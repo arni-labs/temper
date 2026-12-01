@@ -487,17 +487,33 @@ async fn read_hold(state: &ServerState, tenant: &TenantId) -> (StatusCode, Value
 /// records under a hold checks, before it moves on, that the hold it holds
 /// now is that one: a gap between them is a time writes were taken.
 ///
+/// The hold is kept with the tenant's data, so a restart inside its lease
+/// does not end it: a write that commits on a server whose hold a restart
+/// forgot would be lost to the copy.
+///
 /// Workload, per seed: a tenant is held and renewed a seeded number of
 /// times inside its seeded lease; released and held again; left to lapse and
-/// held again; then the process restarts, after a seeded downtime shorter
-/// than the lease, and the tenant is held again.
+/// held again, as a record enters `Waiting` (its timer due 60 s on); then
+/// the process restarts after a seeded downtime inside the lease and boots
+/// (`start_runtime`). The timer falls due while held; the hold is renewed
+/// and released (as control releases a V1 an operator restarted after a way
+/// back), and the process restarts again inside what was the lease. The
+/// tenant is held once more, and the process restarts after a downtime past
+/// that lease.
 ///
 /// Invariants:
 /// - every held answer (PUT, GET) carries a non-empty `since`, and a not-held
 ///   answer an empty one;
 /// - renewals of an unbroken hold keep its `since`;
-/// - a hold begun after a release, a lapse or a restart never has a `since`
-///   any earlier hold had, though it is held under the same key.
+/// - a restart inside the lease comes back held under the same `since`,
+///   refuses a move from outside before it takes one, and keeps the timer
+///   that fell due waiting until the release, which fires it once;
+/// - a release after a restart ends the kept hold too: the next restart
+///   comes back not held and takes a move;
+/// - a hold whose lease ended while the server was down is over after the
+///   restart;
+/// - a hold begun after a release or a lapse (while up or down) never has a
+///   `since` any earlier hold had, though it is held under the same key.
 #[test]
 fn dst_a_hold_since_names_one_unbroken_hold() {
     for seed in 0..SEEDS {
@@ -506,9 +522,12 @@ fn dst_a_hold_since_names_one_unbroken_hold() {
         let mut rng = DeterministicRng::new(seed ^ 0x5157_ce00);
         let store = SimEventStore::no_faults(seed);
         let tenant = TenantId::new(format!("since-{seed}"));
-        let lease = Duration::from_secs(60 + rng.next_bound(240) as u64);
+        // A lease of 2 to 5 min; down long enough for the timer to fall due
+        // after the restart or before it, and back 80 s before the lease ends.
+        let lease = Duration::from_secs(120 + rng.next_bound(180) as u64);
         let renewals = 1 + rng.next_bound(3);
-        let downtime = Duration::from_secs(1 + rng.next_bound(lease.as_secs() as usize - 2) as u64);
+        let downtime =
+            Duration::from_secs(1 + rng.next_bound(lease.as_secs() as usize - 80) as u64);
         let trace = format!("seed {seed}: lease {lease:?}, {renewals} renewals, down {downtime:?}");
         let mut seen: Vec<String> = Vec::new();
         let fresh = |since: String, why: &str, seen: &mut Vec<String>| {
@@ -544,22 +563,118 @@ fn dst_a_hold_since_names_one_unbroken_hold() {
             advance_to(tokio::time::Instant::now() + lease + STEP).await;
             let (_, lapsed) = read_hold(&state, &tenant).await;
             assert_eq!(lapsed["since"], json!(""), "{trace}: lapsed: {lapsed}");
+            state
+                .get_or_create_tenant_entity(&tenant, "Job", "wait", json!({}))
+                .await
+                .unwrap_or_else(|error| panic!("{trace}: create wait: {error}"));
+            act(&state, &tenant, "wait", "Start").await;
             let after_lapse = since_of(hold(&state, &tenant, KEY, lease).await, &trace);
             fresh(after_lapse, "a lapse", &mut seen);
             clock.end(downtime);
         });
+        let held_since = seen.last().cloned().expect("a hold was taken");
 
+        // Restarted inside the lease.
         process_runtime().block_on(async {
             clock.begin();
             let state = server(&store, &[&tenant], &format!("since-{seed}-b"));
+            let _boot = state.start_runtime().await;
+            settle().await;
+            let restarted = since_of(read_hold(&state, &tenant).await, &trace);
+            assert_eq!(
+                restarted, held_since,
+                "{trace}: a restart inside the lease keeps the hold it was under"
+            );
+            let path = "/tdata/Jobs('wait')/Jobs.Poke";
+            let (code, _, body) =
+                request(&state, &tenant, Method::POST, path, Some(json!({}))).await;
+            assert_eq!(
+                code,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{trace}: a restarted held tenant took a move: {body}"
+            );
+            assert_eq!(
+                body["error"]["code"],
+                json!("TenantHeld"),
+                "{trace}: {body}"
+            );
+            assert_eq!(
+                written(&store, &tenant, "wait", "Poke"),
+                0,
+                "{trace}: a refused move was written"
+            );
+            // Past the timer's due time, still inside the lease.
+            advance_to(
+                tokio::time::Instant::now()
+                    + Duration::from_secs(60).saturating_sub(downtime)
+                    + STEP,
+            )
+            .await;
+            assert_eq!(
+                status(&state, &tenant, "wait").await,
+                "Waiting",
+                "{trace}: a restarted held tenant's timer fired"
+            );
+            let renewed = since_of(hold(&state, &tenant, KEY, lease).await, &trace);
+            assert_eq!(
+                renewed, held_since,
+                "{trace}: a renewal after the restart keeps the hold's since"
+            );
+            let (code, body) = release(&state, &tenant, KEY).await;
+            assert_eq!(code, StatusCode::OK, "{trace}: release: {body}");
+            advance_to(tokio::time::Instant::now() + STEP).await;
+            assert_eq!(
+                status(&state, &tenant, "wait").await,
+                "Done",
+                "{trace}: the timer fires once the hold ends"
+            );
+            assert_eq!(
+                written(&store, &tenant, "wait", "Expire"),
+                1,
+                "{trace}: the timer fired once"
+            );
+            clock.end(downtime);
+        });
+
+        // Restarted after that release, inside what was the lease.
+        process_runtime().block_on(async {
+            clock.begin();
+            let state = server(&store, &[&tenant], &format!("since-{seed}-c"));
+            let _boot = state.start_runtime().await;
+            settle().await;
             let (_, restarted) = read_hold(&state, &tenant).await;
             assert_eq!(
                 restarted["held"],
                 json!(false),
-                "{trace}: a restart ends the hold: {restarted}"
+                "{trace}: a hold released after a restart came back: {restarted}"
+            );
+            let path = "/tdata/Jobs('wait')/Jobs.Poke";
+            let (code, _, body) =
+                request(&state, &tenant, Method::POST, path, Some(json!({}))).await;
+            assert_eq!(
+                code,
+                StatusCode::OK,
+                "{trace}: a released tenant refused a move after a restart: {body}"
+            );
+            let last = since_of(hold(&state, &tenant, KEY, lease).await, &trace);
+            fresh(last, "a release after a restart", &mut seen);
+            clock.end(lease + downtime);
+        });
+
+        // Restarted after the lease ran out while down.
+        process_runtime().block_on(async {
+            clock.begin();
+            let state = server(&store, &[&tenant], &format!("since-{seed}-d"));
+            let _boot = state.start_runtime().await;
+            settle().await;
+            let (_, restarted) = read_hold(&state, &tenant).await;
+            assert_eq!(
+                restarted["held"],
+                json!(false),
+                "{trace}: a hold that lapsed while down is over: {restarted}"
             );
             let after_restart = since_of(hold(&state, &tenant, KEY, lease).await, &trace);
-            fresh(after_restart, "a restart", &mut seen);
+            fresh(after_restart, "a lapse while down", &mut seen);
             clock.end(Duration::ZERO);
         });
     }

@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
-use temper_runtime::scheduler::sim_now;
+use chrono::{DateTime, SecondsFormat, Utc};
+use temper_runtime::scheduler::{sim_now, sim_uuid};
 use temper_runtime::tenant::TenantId;
 use tokio::sync::Notify;
 
@@ -43,6 +43,11 @@ pub struct WriteHold {
     /// Whose hold it is: only the same key renews or releases it, so a caller
     /// whose hold lapsed cannot end another's that came after.
     pub key: String,
+    /// This unbroken hold's name: `<id>:<when it began>`, the id new for
+    /// each hold begun. Renewals keep it; a hold begun after a release, a
+    /// lapse or a restart has another, so a caller that compares it knows
+    /// whether the tenant was held without a gap since it last looked.
+    pub since: String,
     /// When the lease ends unless it is renewed.
     pub until: DateTime<Utc>,
     /// What a refused writer is told.
@@ -85,14 +90,21 @@ impl WriteHolds {
         reason: &str,
     ) -> Result<WriteHold, WriteHold> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(other) = held.get(tenant)
-            && other.until > sim_now()
-            && other.key != key
-        {
-            return Err(other.clone());
-        }
+        let now = sim_now();
+        let unbroken = match held.get(tenant) {
+            Some(other) if other.until > now && other.key != key => return Err(other.clone()),
+            Some(own) if own.until > now => Some(own.since.clone()),
+            _ => None,
+        };
         let hold = WriteHold {
             key: key.to_string(),
+            since: unbroken.unwrap_or_else(|| {
+                format!(
+                    "{}:{}",
+                    sim_uuid(),
+                    now.to_rfc3339_opts(SecondsFormat::Millis, true)
+                )
+            }),
             until: lease_end(lease),
             reason: reason.chars().take(MAX_HOLD_REASON_CHARS).collect(),
         };

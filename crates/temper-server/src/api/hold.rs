@@ -101,6 +101,7 @@ fn answer(standing: HoldStanding) -> Response {
         Some(hold) => serde_json::json!({
             "held": true,
             "key": hold.key,
+            "since": hold.since,
             "until": hold.until.to_rfc3339(),
             "reason": hold.reason,
             "settling": standing.settling,
@@ -108,6 +109,7 @@ fn answer(standing: HoldStanding) -> Response {
         None => serde_json::json!({
             "held": false,
             "key": "",
+            "since": "",
             "until": "",
             "reason": "",
             "settling": standing.settling,
