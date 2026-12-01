@@ -9,6 +9,7 @@ mod decisions;
 mod decisions_access;
 mod decisions_get;
 mod files;
+mod hold;
 mod policies;
 mod repl;
 mod secrets;
@@ -120,6 +121,12 @@ pub fn build_api_router() -> Router<ServerState> {
         .route(
             "/tenants/{tenant}/secrets",
             get(secrets::handle_list_secrets),
+        )
+        .route(
+            "/tenants/{tenant}/hold",
+            put(hold::handle_put_hold)
+                .get(hold::handle_get_hold)
+                .delete(hold::handle_delete_hold),
         )
         // Policy CRUD
         .route(

@@ -32,6 +32,7 @@ pub(crate) mod storage_caps;
 pub mod trajectory;
 pub mod wasm_invocation_log;
 pub(crate) mod wasm_log_pruner;
+pub mod write_holds;
 pub(crate) mod write_record;
 
 pub use admission::{AdmissionController, AdmissionOutcome, AdmissionPermit};
@@ -561,6 +562,9 @@ pub struct ServerState {
     /// idempotency key, each tried again until it lands or fails otherwise
     /// (`dispatch::owed_writes`). In memory only: a restart loses them.
     pub(crate) owed_writes: Arc<Mutex<BTreeMap<String, dispatch::owed_writes::OwedWrite>>>,
+    /// The tenants whose writes are held now (`write_holds`). In memory
+    /// only: a restart ends every hold.
+    pub(crate) write_holds: Arc<write_holds::WriteHolds>,
     /// Published under the registry lock after durable timer recovery.
     pub(crate) timer_recovery_complete: Arc<std::sync::atomic::AtomicBool>,
     /// Tenants restored after the server serves, which are starting until
@@ -891,6 +895,7 @@ impl ServerState {
             call_process_id: temper_runtime::scheduler::sim_uuid(),
             follow_ons_held: Arc::default(),
             owed_writes: Arc::default(),
+            write_holds: Arc::default(),
             timer_recovery_complete: Arc::default(),
             tenant_restore: Arc::default(),
             runtime_started: Arc::default(),
@@ -1181,6 +1186,7 @@ impl ServerState {
             call_process_id: temper_runtime::scheduler::sim_uuid(),
             follow_ons_held: Arc::default(),
             owed_writes: Arc::default(),
+            write_holds: Arc::default(),
             timer_recovery_complete: Arc::default(),
             tenant_restore: Arc::default(),
             runtime_started: Arc::default(),

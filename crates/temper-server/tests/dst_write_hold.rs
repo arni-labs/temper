@@ -1,0 +1,410 @@
+//! DST: a held tenant takes no write and fires no timer until its hold ends,
+//! then fires each timer that fell due once.
+//!
+//! Workload, per seed: two tenants serve `Job`. In each, one record enters
+//! `Waiting`, whose state timer fires `Expire` after 60 s, and one is
+//! `Planned`, which schedules `Run` 90 s on. One tenant is held over HTTP
+//! (`PUT /api/tenants/{t}/hold`) before either falls due, with a seeded
+//! lease, and renewed once. The hold then ends one of two ways, drawn per
+//! seed: it is released (`DELETE`) at a seeded time, or its caller stops
+//! renewing and it lapses. At a seeded time while it is held, a caller tries
+//! a move and a read over OData.
+//!
+//! Invariants:
+//! - while held, the held tenant's timer and scheduled action do not fire,
+//!   and the other tenant's fire on time: a hold is the tenant's alone;
+//! - while held, a move from outside is refused 503 `TenantHeld` with the
+//!   hold's reason and a Retry-After, and a read is served;
+//! - a renewed hold does not lapse at its first lease's end;
+//! - once the hold ends, released or lapsed, each timer that fell due fires
+//!   within a step, and exactly once; and moves are taken again.
+//!
+//! The process runs in a single-threaded, paused-clock runtime; the
+//! simulation clock is that runtime's clock.
+
+#[path = "dst_state_timers_follow_state/process_clock.rs"]
+mod process_clock;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use process_clock::ProcessClock;
+use serde_json::{Value, json};
+use temper_authz::{AuthenticatedRequestContext, SecurityContext};
+use temper_runtime::ActorSystem;
+use temper_runtime::scheduler::{DeterministicIdGen, DeterministicRng, install_sim_context};
+use temper_runtime::tenant::TenantId;
+use temper_server::registry::SpecRegistry;
+use temper_server::request_context::AgentContext;
+use temper_server::{ServerState, StorageStack, build_router};
+use temper_spec::csdl::parse_csdl;
+use temper_store_sim::SimEventStore;
+use tower::ServiceExt;
+
+const SEEDS: u64 = 32;
+const STEP: Duration = Duration::from_secs(2);
+const REASON: &str = "moving to V2, try again in a moment";
+
+/// `Poke` counts itself, so it is written: a move that changes nothing
+/// writes no event.
+const JOB: &str = r#"
+[automaton]
+name = "Job"
+states = ["Idle", "Waiting", "Planned", "Done", "Ran"]
+initial = "Idle"
+allow_indefinite_states = ["Idle", "Done", "Ran", "Planned"]
+
+[[state]]
+name = "pokes"
+type = "counter"
+initial = 0
+
+[[action]]
+name = "Start"
+from = ["Idle"]
+to = "Waiting"
+
+[[action]]
+name = "Plan"
+from = ["Idle"]
+to = "Planned"
+effect = ["schedule('Run', 90)"]
+
+[[action]]
+name = "Poke"
+from = ["Waiting", "Planned", "Done", "Ran"]
+effect = ["pokes += 1"]
+
+[[action]]
+name = "Expire"
+from = ["Waiting"]
+to = "Done"
+
+[[action]]
+name = "Run"
+from = ["Planned"]
+to = "Ran"
+
+[[state_timeout]]
+state = "Waiting"
+after_seconds = 60
+on_timeout = "Expire"
+"#;
+
+const CSDL: &str = r#"<?xml version="1.0"?>
+<edmx:Edmx Version="4.0" xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx">
+<edmx:DataServices><Schema Namespace="Jobs" xmlns="http://docs.oasis-open.org/odata/ns/edm">
+<EntityType Name="Job"><Key><PropertyRef Name="Id"/></Key>
+<Property Name="Id" Type="Edm.String" Nullable="false"/>
+</EntityType>
+<Action Name="Start" IsBound="true"><Parameter Name="bindingParameter" Type="Jobs.Job"/></Action>
+<Action Name="Plan" IsBound="true"><Parameter Name="bindingParameter" Type="Jobs.Job"/></Action>
+<Action Name="Poke" IsBound="true"><Parameter Name="bindingParameter" Type="Jobs.Job"/></Action>
+<Action Name="Expire" IsBound="true"><Parameter Name="bindingParameter" Type="Jobs.Job"/></Action>
+<Action Name="Run" IsBound="true"><Parameter Name="bindingParameter" Type="Jobs.Job"/></Action>
+<EntityContainer Name="Container"><EntitySet Name="Jobs" EntityType="Jobs.Job"/></EntityContainer>
+</Schema></edmx:DataServices></edmx:Edmx>"#;
+
+/// Test-only blanket permit: this file checks the hold, not authorization.
+const PERMIT_ALL: &str = "permit(principal, action, resource);";
+
+fn server(store: &SimEventStore, tenants: &[&TenantId], name: &str) -> ServerState {
+    let mut registry = SpecRegistry::new();
+    for tenant in tenants {
+        let csdl = parse_csdl(CSDL).expect("CSDL parses");
+        registry.register_tenant((*tenant).clone(), csdl, CSDL.to_string(), &[("Job", JOB)]);
+    }
+    let mut state = ServerState::from_registry(ActorSystem::new(name), registry);
+    state.set_storage_stack(StorageStack::from_sim(store.clone(), None));
+    for tenant in tenants {
+        state
+            .authz
+            .reload_tenant_policies(tenant.as_str(), PERMIT_ALL)
+            .expect("the tenant policy parses");
+    }
+    state
+}
+
+fn process_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("runtime builds")
+}
+
+async fn settle() {
+    for _ in 0..600 {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn advance_to(at: tokio::time::Instant) {
+    tokio::time::advance(at.saturating_duration_since(tokio::time::Instant::now())).await;
+    settle().await;
+}
+
+/// One HTTP request as an authenticated caller of `tenant`: its status, the
+/// Retry-After it carries, and its body.
+async fn request(
+    state: &ServerState,
+    tenant: &TenantId,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Content-Type", "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .expect("the request builds");
+    request
+        .extensions_mut()
+        .insert(AuthenticatedRequestContext::new(
+            tenant.clone(),
+            SecurityContext::from_resolved_identity("holder", "test-agent", None),
+        ));
+    let response = build_router(state.clone())
+        .oneshot(request)
+        .await
+        .expect("the router answers");
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("the body reads");
+    (
+        status,
+        retry_after,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn hold(state: &ServerState, tenant: &TenantId, lease: Duration) -> Value {
+    let (status, _, body) = request(
+        state,
+        tenant,
+        Method::PUT,
+        &format!("/api/tenants/{tenant}/hold"),
+        Some(json!({ "lease_ms": lease.as_millis() as u64, "reason": REASON })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "hold {tenant}: {body}");
+    body
+}
+
+async fn act(state: &ServerState, tenant: &TenantId, id: &str, action: &str) {
+    let answer = state
+        .dispatch_tenant_action(
+            tenant,
+            "Job",
+            id,
+            action,
+            json!({}),
+            &AgentContext::default(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{tenant} {id}: {action}: {error}"));
+    assert!(answer.success, "{tenant} {id}: {action}: {answer:?}");
+    settle().await;
+}
+
+async fn status(state: &ServerState, tenant: &TenantId, id: &str) -> String {
+    state
+        .get_tenant_entity_state(tenant, "Job", id)
+        .await
+        .map(|response| response.state.status)
+        .unwrap_or_else(|error| format!("<unreadable: {error}>"))
+}
+
+/// How many times `action` was written on the record.
+fn written(store: &SimEventStore, tenant: &TenantId, id: &str, action: &str) -> usize {
+    store
+        .dump_journal(&format!("{tenant}:Job:{id}"))
+        .iter()
+        .filter(|envelope| envelope.event_type == action)
+        .count()
+}
+
+/// What a held tenant's records read while held, and how its other
+/// tenant's read.
+async fn check_held(state: &ServerState, held: &TenantId, free: &TenantId, trace: &str) {
+    assert_eq!(
+        status(state, held, "wait").await,
+        "Waiting",
+        "{trace}: a held tenant's timer fired"
+    );
+    assert_eq!(
+        status(state, held, "plan").await,
+        "Planned",
+        "{trace}: a held tenant's scheduled action fired"
+    );
+    assert_eq!(
+        status(state, free, "wait").await,
+        "Done",
+        "{trace}: the other tenant's timer waited on another's hold"
+    );
+    assert_eq!(
+        status(state, free, "plan").await,
+        "Ran",
+        "{trace}: the other tenant's scheduled action waited on another's hold"
+    );
+}
+
+#[test]
+fn dst_a_held_tenant_writes_nothing_and_fires_each_due_timer_once_after() {
+    for seed in 0..SEEDS {
+        let clock = Arc::new(ProcessClock::new());
+        let _sim = install_sim_context(clock.clone(), Arc::new(DeterministicIdGen::new(seed)));
+        let mut rng = DeterministicRng::new(seed ^ 0x401d_5eed);
+        let store = SimEventStore::no_faults(seed);
+        let held = TenantId::new(format!("held-{seed}"));
+        let free = TenantId::new(format!("free-{seed}"));
+        // A lease of 120 s to 6 min, renewed at 50 s.
+        let lease = Duration::from_secs(120 + rng.next_bound(240) as u64);
+        let renewed_at = Duration::from_secs(50);
+        let lapses_at = renewed_at + lease;
+        let released = rng.next_bound(2) == 0;
+        // Released after both fall due (90 s) and before it would lapse.
+        let ends_at = if released {
+            Duration::from_secs(100 + rng.next_bound((lapses_at.as_secs() - 110) as usize) as u64)
+        } else {
+            lapses_at
+        };
+        let probe_at =
+            Duration::from_secs(92 + rng.next_bound((ends_at.as_secs() - 96) as usize) as u64);
+        let trace = format!(
+            "seed {seed}: lease {lease:?}, {} at {ends_at:?}, probed at {probe_at:?}",
+            if released { "released" } else { "lapses" }
+        );
+
+        process_runtime().block_on(async {
+            clock.begin();
+            let state = server(&store, &[&held, &free], &format!("hold-{seed}"));
+            let t0 = tokio::time::Instant::now();
+            for tenant in [&held, &free] {
+                for id in ["wait", "plan"] {
+                    state
+                        .get_or_create_tenant_entity(tenant, "Job", id, json!({}))
+                        .await
+                        .unwrap_or_else(|error| panic!("{trace}: {tenant} create {id}: {error}"));
+                }
+                act(&state, tenant, "wait", "Start").await;
+                act(&state, tenant, "plan", "Plan").await;
+            }
+            let first = hold(&state, &held, lease).await;
+            assert!(
+                first["held_until"].is_string(),
+                "{trace}: the hold answers its end: {first}"
+            );
+            assert_eq!(
+                first["settling"],
+                json!(0),
+                "{trace}: nothing was in flight: {first}"
+            );
+
+            advance_to(t0 + renewed_at).await;
+            hold(&state, &held, lease).await;
+
+            advance_to(t0 + probe_at).await;
+            check_held(&state, &held, &free, &trace).await;
+            let path = "/tdata/Jobs('wait')/Jobs.Poke";
+            let (code, retry_after, body) =
+                request(&state, &held, Method::POST, path, Some(json!({}))).await;
+            assert_eq!(
+                code,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{trace}: a held tenant took a move: {body}"
+            );
+            assert_eq!(
+                body["error"]["code"],
+                json!("TenantHeld"),
+                "{trace}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(REASON),
+                "{trace}: the refusal says the hold's reason: {body}"
+            );
+            assert!(
+                retry_after.is_some(),
+                "{trace}: the refusal says when to try again"
+            );
+            let (code, _, body) =
+                request(&state, &held, Method::GET, "/tdata/Jobs('wait')", None).await;
+            assert_eq!(
+                code,
+                StatusCode::OK,
+                "{trace}: a held tenant serves reads: {body}"
+            );
+            assert_eq!(
+                written(&store, &held, "wait", "Poke"),
+                0,
+                "{trace}: a refused move was written"
+            );
+
+            if !released {
+                // Past the first lease, the renewal still holds.
+                advance_to(t0 + lease + STEP).await;
+                if lease + STEP < lapses_at {
+                    check_held(&state, &held, &free, &trace).await;
+                }
+            }
+            if released {
+                advance_to(t0 + ends_at).await;
+                let (code, _, body) = request(
+                    &state,
+                    &held,
+                    Method::DELETE,
+                    &format!("/api/tenants/{held}/hold"),
+                    None,
+                )
+                .await;
+                assert_eq!(code, StatusCode::OK, "{trace}: release: {body}");
+                assert!(body["held_until"].is_null(), "{trace}: released: {body}");
+            }
+            advance_to(t0 + ends_at + STEP).await;
+            assert_eq!(
+                status(&state, &held, "wait").await,
+                "Done",
+                "{trace}: the timer fires once the hold ends"
+            );
+            assert_eq!(
+                status(&state, &held, "plan").await,
+                "Ran",
+                "{trace}: the scheduled action fires once the hold ends"
+            );
+            let (code, _, body) = request(&state, &held, Method::POST, path, Some(json!({}))).await;
+            assert_eq!(
+                code,
+                StatusCode::OK,
+                "{trace}: moves are taken once the hold ends: {body}"
+            );
+
+            // Long after, each fired exactly once.
+            advance_to(t0 + ends_at + Duration::from_secs(600)).await;
+            for tenant in [&held, &free] {
+                assert_eq!(
+                    written(&store, tenant, "wait", "Expire"),
+                    1,
+                    "{trace}: {tenant}: Expire"
+                );
+                assert_eq!(
+                    written(&store, tenant, "plan", "Run"),
+                    1,
+                    "{trace}: {tenant}: Run"
+                );
+            }
+            clock.end(Duration::ZERO);
+        });
+    }
+}

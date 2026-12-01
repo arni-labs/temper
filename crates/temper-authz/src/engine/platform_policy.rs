@@ -81,6 +81,13 @@ unless {{ {authority}
 permit(principal, action in [Action::"create", Action::"Create", Action::"update", Action::"delete", Action::"Pause", Action::"Resume", Action::"Delete"], resource is HttpEndpoint)
 when {{ {authority} }};
 
+// A hold stops every outside write to the tenant and its timers until it is
+// released or lapses (temper-server `state::write_holds`); the platform holds
+// one, and a tenant's own policy may let others.
+@id("system-platform:tenant-hold-permit")
+permit(principal, action == Action::"HoldWrites", resource is TenantHold)
+when {{ {authority} }};
+
 @id("system-platform:protect-http-endpoint-management")
 forbid(principal, action in [Action::"create", Action::"Create", Action::"update", Action::"delete", Action::"Pause", Action::"Resume", Action::"Delete"], resource is HttpEndpoint)
 unless {{ {authority} }};
