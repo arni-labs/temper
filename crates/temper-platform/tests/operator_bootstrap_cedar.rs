@@ -27,6 +27,8 @@ use temper_store_turso::TursoEventStore;
 use tower::ServiceExt;
 
 mod common;
+#[path = "operator_bootstrap_cedar/pending_work.rs"]
+mod pending_work;
 use common::http::body_json;
 
 const OPERATOR_KEY: &str = "tmpr_operator-bootstrap-cedar";
