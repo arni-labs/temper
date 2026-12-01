@@ -110,8 +110,20 @@ pub fn validate(addr: *const libc::c_void) -> bool {
 mod test {
     use super::*;
 
+    /// The pipe is one per process, opened on first use, and a first use
+    /// closes whatever pipe is open: two at once close each other's, and a
+    /// write to the closed one fails validation. The tests run in parallel
+    /// threads, so they take turns.
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        TURN.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn validate_stack() {
+        let _turn = turn();
         let i = 0;
 
         assert!(validate(&i as *const _ as *const libc::c_void));
@@ -119,6 +131,7 @@ mod test {
 
     #[test]
     fn validate_heap() {
+        let _turn = turn();
         let vec = vec![0; 1000];
 
         for i in vec.iter() {
@@ -128,6 +141,7 @@ mod test {
 
     #[test]
     fn failed_validate() {
+        let _turn = turn();
         assert!(!validate(std::ptr::null::<libc::c_void>()));
         assert!(!validate(-1_i32 as usize as *const libc::c_void))
     }
