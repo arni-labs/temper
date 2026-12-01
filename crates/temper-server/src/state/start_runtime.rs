@@ -12,7 +12,8 @@ impl ServerState {
     /// WASM modules are loaded and its apps installed, and before requests can
     /// act on records: a timer re-armed here may fire at once.
     ///
-    /// It repairs catalog rows behind their journals for every registered tenant,
+    /// It takes up again the write holds the tenants' rows keep
+    /// (`write_holds`), then repairs catalog rows behind their journals for every registered tenant,
     /// then restores saved timers and reconciles repaired records through the boot
     /// fire gate before returning. It starts runtime metrics and the background
     /// carries that the installed versions hold for stored records
@@ -28,6 +29,8 @@ impl ServerState {
             return None;
         }
         self.spawn_runtime_metrics_loop();
+        // Holds first: a timer re-armed below that falls due waits on one.
+        self.restore_write_holds().await;
         let boot = self.rearm_state_timers().await;
         // Report once the boot's timers are armed, even when none are, and
         // from now on make timers wait again by the wall clock after a resume.
@@ -49,6 +52,7 @@ impl ServerState {
             self.runtime_started.load(Ordering::SeqCst),
             "a tenant restored after serving starts after the server's runtime"
         );
+        self.restore_write_hold(tenant).await?;
         let _walk = self.rearm_tenant_timers(tenant).await?;
         if self.tenants_with_carries().contains(tenant) {
             self.spawn_carry_stranded(vec![tenant.clone()]);

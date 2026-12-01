@@ -877,6 +877,30 @@ impl EventStore for TenantStoreRouter {
             .await
     }
 
+    #[instrument(skip_all, fields(otel.name = "router.put_tenant_hold"))]
+    async fn put_tenant_hold(
+        &self,
+        hold: &temper_runtime::persistence::TenantHoldRecord,
+    ) -> Result<(), PersistenceError> {
+        let store = self.store_for_tenant(&hold.tenant).await?;
+        store.put_tenant_hold(hold).await
+    }
+
+    #[instrument(skip_all, fields(tenant, otel.name = "router.delete_tenant_hold"))]
+    async fn delete_tenant_hold(&self, tenant: &str) -> Result<(), PersistenceError> {
+        let store = self.store_for_tenant(tenant).await?;
+        store.delete_tenant_hold(tenant).await
+    }
+
+    #[instrument(skip_all, fields(tenant, otel.name = "router.load_tenant_hold"))]
+    async fn load_tenant_hold(
+        &self,
+        tenant: &str,
+    ) -> Result<Option<temper_runtime::persistence::TenantHoldRecord>, PersistenceError> {
+        let store = self.store_for_tenant(tenant).await?;
+        store.load_tenant_hold(tenant).await
+    }
+
     #[instrument(skip_all, fields(tenant, entity_type, otel.name = "router.write_meaning"))]
     async fn write_meaning(
         &self,

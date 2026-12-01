@@ -179,6 +179,8 @@ struct SimEventStoreInner {
     /// Pending scheduled actions, committed with the event that armed them
     /// under the same lock. `(tenant, entity_type, entity_id, arm_id) -> row`.
     scheduled_actions: BTreeMap<(String, String, String, String), ScheduledActionRecord>,
+    /// Each tenant's write-hold row.
+    tenant_holds: BTreeMap<String, temper_runtime::persistence::TenantHoldRecord>,
     /// While set, `delete_scheduled_action` never completes, as when the
     /// process stops before it. See `hold_scheduled_action_deletes`.
     scheduled_deletes_held: bool,
@@ -240,6 +242,7 @@ impl SimEventStore {
                 key_index_watermark: BTreeMap::new(),
                 meaning: BTreeMap::new(),
                 scheduled_actions: BTreeMap::new(),
+                tenant_holds: BTreeMap::new(),
                 scheduled_deletes_held: false,
                 pending_scheduled_delete_failures: 0,
                 pending_scheduled_list_failures: BTreeMap::new(),
@@ -936,6 +939,29 @@ impl EventStore for SimEventStore {
             arm_id.to_string(),
         ));
         Ok(())
+    }
+
+    async fn put_tenant_hold(
+        &self,
+        hold: &temper_runtime::persistence::TenantHoldRecord,
+    ) -> Result<(), PersistenceError> {
+        let mut inner = self.inner.lock().expect("SimEventStore lock poisoned"); // ci-ok: infallible lock
+        inner.tenant_holds.insert(hold.tenant.clone(), hold.clone());
+        Ok(())
+    }
+
+    async fn delete_tenant_hold(&self, tenant: &str) -> Result<(), PersistenceError> {
+        let mut inner = self.inner.lock().expect("SimEventStore lock poisoned"); // ci-ok: infallible lock
+        inner.tenant_holds.remove(tenant);
+        Ok(())
+    }
+
+    async fn load_tenant_hold(
+        &self,
+        tenant: &str,
+    ) -> Result<Option<temper_runtime::persistence::TenantHoldRecord>, PersistenceError> {
+        let inner = self.inner.lock().expect("SimEventStore lock poisoned"); // ci-ok: infallible lock
+        Ok(inner.tenant_holds.get(tenant).cloned())
     }
 
     async fn backfill_entity_keys(

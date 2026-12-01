@@ -25,6 +25,7 @@ mod secrets;
 mod spec_originals;
 mod specs;
 mod state_timers;
+mod tenant_holds;
 pub use inputs::{PostgresEvolutionRecordInsert, PostgresPolicyApprovalCommit};
 use rows::*;
 pub use secrets::{PostgresSecretRow, PostgresSecretVersionRow};

@@ -68,6 +68,7 @@ mod spec_versions;
 mod specs;
 mod state_timers;
 pub mod sync_adopt;
+mod tenant_holds;
 #[cfg(test)]
 mod tests;
 mod trajectory;
@@ -450,6 +451,9 @@ impl TursoEventStore {
         .await?;
         secrets::backfill_versions(&conn).await?;
         conn.execute(schema::CREATE_STATE_TIMERS_TABLE, ())
+            .await
+            .map_err(storage_error)?;
+        conn.execute(schema::CREATE_TENANT_HOLDS_TABLE, ())
             .await
             .map_err(storage_error)?;
         conn.execute(schema::CREATE_SCHEDULED_ACTIONS_TABLE, ())

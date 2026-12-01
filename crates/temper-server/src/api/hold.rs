@@ -6,9 +6,14 @@
 //! - `DELETE /api/tenants/{tenant}/hold?key=...`: end `key`'s hold now (also
 //!   when there is none).
 //!
-//! Each answers 200 `{"held": bool, "key": "...", "until": "<iso>", "reason":
+//! Each answers 200 `{"held": bool, "key": "...", "since": "...", "until": "<iso>", "reason":
 //! "...", "settling": n}` (empty strings when not held), where `settling`
-//! counts the kernel's follow-on work for the tenant still in flight. A hold
+//! counts the kernel's follow-on work for the tenant still in flight. `since`
+//! names one unbroken hold: renewals keep it, and a hold begun after a
+//! release or a lapse has another. The hold is kept with the tenant's data,
+//! so a restart inside the lease keeps it and its `since`; one that could not
+//! be written (or a release whose removal could not be) answers 503
+//! `HoldNotSaved` and changes nothing. A hold
 //! or release while another key holds the tenant answers 409
 //! `HeldByAnother` and changes nothing. Cedar decides who may: the
 //! `HoldWrites` action on the `TenantHold` resource, which the platform holds
@@ -31,7 +36,7 @@ use crate::authz::{
 };
 use crate::response::odata_error;
 use crate::state::ServerState;
-use crate::state::write_holds::HoldStanding;
+use crate::state::write_holds::{HoldRefused, HoldStanding};
 
 /// The longest key a hold takes: a caller's id for its own hold.
 const MAX_KEY_CHARS: usize = 200;
@@ -118,17 +123,27 @@ fn answer(standing: HoldStanding) -> Response {
     (StatusCode::OK, axum::Json(body)).into_response()
 }
 
-fn held_by_another(standing: HoldStanding) -> Response {
-    let until = standing
-        .hold
-        .map(|hold| hold.until.to_rfc3339())
-        .unwrap_or_default();
-    odata_error(
-        StatusCode::CONFLICT,
-        "HeldByAnother",
-        &format!("Another key holds this tenant's writes until {until}"),
-    )
-    .into_response()
+fn refused(refusal: HoldRefused) -> Response {
+    match refusal {
+        HoldRefused::HeldByAnother(standing) => {
+            let until = standing
+                .hold
+                .map(|hold| hold.until.to_rfc3339())
+                .unwrap_or_default();
+            odata_error(
+                StatusCode::CONFLICT,
+                "HeldByAnother",
+                &format!("Another key holds this tenant's writes until {until}"),
+            )
+            .into_response()
+        }
+        HoldRefused::NotSaved(_) => odata_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "HoldNotSaved",
+            "The hold could not be kept with the tenant's data; nothing changed. Try again.",
+        )
+        .into_response(),
+    }
 }
 
 /// `PUT /api/tenants/{tenant}/hold`.
@@ -147,14 +162,17 @@ pub(super) async fn handle_put_hold(
         )
             .into_response();
     }
-    match state.hold_writes(
-        &tenant,
-        body.key.trim(),
-        Duration::from_millis(body.lease_ms),
-        body.reason.trim(),
-    ) {
+    match state
+        .hold_writes(
+            &tenant,
+            body.key.trim(),
+            Duration::from_millis(body.lease_ms),
+            body.reason.trim(),
+        )
+        .await
+    {
         Ok(standing) => answer(standing),
-        Err(other) => held_by_another(other),
+        Err(refusal) => refused(refusal),
     }
 }
 
@@ -175,8 +193,8 @@ pub(super) async fn handle_delete_hold(
     if let Some(refusal) = bad_key(&query.key) {
         return refusal;
     }
-    match state.release_writes(&tenant, query.key.trim()) {
+    match state.release_writes(&tenant, query.key.trim()).await {
         Ok(()) => answer(state.write_hold(&tenant)),
-        Err(other) => held_by_another(other),
+        Err(refusal) => refused(refusal),
     }
 }

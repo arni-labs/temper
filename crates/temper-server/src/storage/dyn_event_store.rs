@@ -108,6 +108,24 @@ pub trait DynEventStore: Send + Sync {
         arm_id: &'a str,
     ) -> EventStoreFuture<'a, Result<(), PersistenceError>>;
 
+    fn put_tenant_hold<'a>(
+        &'a self,
+        hold: &'a temper_runtime::persistence::TenantHoldRecord,
+    ) -> EventStoreFuture<'a, Result<(), PersistenceError>>;
+
+    fn delete_tenant_hold<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> EventStoreFuture<'a, Result<(), PersistenceError>>;
+
+    fn load_tenant_hold<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> EventStoreFuture<
+        'a,
+        Result<Option<temper_runtime::persistence::TenantHoldRecord>, PersistenceError>,
+    >;
+
     fn write_meaning<'a>(
         &'a self,
         tenant: &'a str,

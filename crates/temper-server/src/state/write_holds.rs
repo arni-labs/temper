@@ -13,15 +13,19 @@
 //!
 //! The hold is a lease: it is held while the clock is before its end, so it
 //! lapses by itself when its caller stops renewing, and no caller that dies
-//! leaves a tenant held. It lives in this process only: a restart ends it.
-//! That fails open, which is safe for a caller that checks after copying that
-//! nothing moved since it began.
+//! leaves a tenant held. It is kept with the tenant's data (one row per
+//! tenant, written before the hold or release takes effect here), so a
+//! restarted server is still held, under the same `since`, until the lease
+//! ends: the boot reads the row before it serves the tenant
+//! ([`ServerState::restore_write_hold`]). A lease that ended while the server
+//! was down is over, and the next hold is a new one.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use temper_runtime::persistence::TenantHoldRecord;
 use temper_runtime::scheduler::{sim_now, sim_uuid};
 use temper_runtime::tenant::TenantId;
 use tokio::sync::Notify;
@@ -59,6 +63,19 @@ pub struct WriteHold {
 pub struct WriteHolds {
     held: Mutex<BTreeMap<TenantId, WriteHold>>,
     released: Notify,
+    /// One hold or release at a time, so the stored row and `held` change in
+    /// the same order.
+    turn: tokio::sync::Mutex<()>,
+}
+
+/// Why a hold or release changed nothing.
+#[derive(Debug)]
+pub enum HoldRefused {
+    /// Another key holds the tenant, as that hold stands.
+    HeldByAnother(HoldStanding),
+    /// The hold's row could not be written, so the hold was not taken (or
+    /// not ended): a hold this server could forget on a restart is no hold.
+    NotSaved(String),
 }
 
 /// The lease's end from now, at most [`MAX_HOLD_LEASE`] away.
@@ -79,17 +96,18 @@ impl WriteHolds {
         None
     }
 
-    /// Hold `tenant` under `key` for `lease` from now, or renew the hold
-    /// `key` has; the reason is replaced. A hold under another key is
-    /// left as it is and answered as the error.
-    pub fn hold(
+    /// The hold `key` takes on `tenant` for `lease` from now: a new one, or
+    /// a renewal of the hold `key` has, which keeps its `since`; the reason
+    /// is replaced. A hold under another key is answered as the error.
+    /// Nothing changes until [`Self::set`].
+    fn next_hold(
         &self,
         tenant: &TenantId,
         key: &str,
         lease: Duration,
         reason: &str,
     ) -> Result<WriteHold, WriteHold> {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let now = sim_now();
         let unbroken = match held.get(tenant) {
             Some(other) if other.until > now && other.key != key => return Err(other.clone()),
@@ -108,25 +126,32 @@ impl WriteHolds {
             until: lease_end(lease),
             reason: reason.chars().take(MAX_HOLD_REASON_CHARS).collect(),
         };
-        held.insert(tenant.clone(), hold.clone());
         Ok(hold)
     }
 
-    /// End `tenant`'s hold under `key` now, and wake whatever waits on it.
-    /// Ending a hold that is not there does nothing; a hold under another
-    /// key is left as it is and answered as the error.
-    pub fn release(&self, tenant: &TenantId, key: &str) -> Result<(), WriteHold> {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        match held.get(tenant) {
-            Some(other) if other.until > sim_now() && other.key != key => Err(other.clone()),
-            Some(_) => {
-                held.remove(tenant);
-                drop(held);
-                self.released.notify_waiters();
-                Ok(())
-            }
-            None => Ok(()),
+    /// Make `hold` `tenant`'s hold here.
+    fn set(&self, tenant: &TenantId, hold: WriteHold) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(tenant.clone(), hold);
+    }
+
+    /// Err when another key holds `tenant` now, as that hold stands.
+    fn releasable(&self, tenant: &TenantId, key: &str) -> Result<(), WriteHold> {
+        match self.get(tenant) {
+            Some(other) if other.key != key => Err(other),
+            _ => Ok(()),
         }
+    }
+
+    /// End `tenant`'s hold here, and wake whatever waits on it.
+    fn remove(&self, tenant: &TenantId) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(tenant);
+        self.released.notify_waiters();
     }
 
     /// Wait until `tenant` is not held: released, or its lease ended.
@@ -160,48 +185,133 @@ pub struct HoldStanding {
     pub settling: usize,
 }
 
+/// The longest wait between boot reads of a hold row that would not read.
+const LAST_RESTORE_WAIT: Duration = Duration::from_secs(30);
+
 impl ServerState {
     /// Hold `tenant`'s writes under `key` for `lease`, or renew `key`'s
-    /// hold. Err: another key holds it, as that hold stands.
-    pub fn hold_writes(
+    /// hold. The row is written first: a hold that could not be kept is not
+    /// taken.
+    pub async fn hold_writes(
         &self,
         tenant: &TenantId,
         key: &str,
         lease: Duration,
         reason: &str,
-    ) -> Result<HoldStanding, HoldStanding> {
-        let standing = |hold| HoldStanding {
-            hold: Some(hold),
-            settling: self.follow_ons_settling(tenant),
-        };
+    ) -> Result<HoldStanding, HoldRefused> {
+        let _turn = self.write_holds.turn.lock().await;
         let hold = self
             .write_holds
-            .hold(tenant, key, lease, reason)
-            .map_err(standing)?;
-        tracing::info!(tenant = %tenant, until = %hold.until, "tenant writes held");
-        Ok(standing(hold))
+            .next_hold(tenant, key, lease, reason)
+            .map_err(|other| HoldRefused::HeldByAnother(self.standing(tenant, Some(other))))?;
+        if let Some((store, _)) = self.event_journal() {
+            let row = TenantHoldRecord {
+                tenant: tenant.as_str().to_string(),
+                key: hold.key.clone(),
+                since: hold.since.clone(),
+                until: hold.until,
+                reason: hold.reason.clone(),
+            };
+            store.put_tenant_hold(&row).await.map_err(|error| {
+                tracing::error!(tenant = %tenant, %error, "tenant hold row not written; not held");
+                HoldRefused::NotSaved(error.to_string())
+            })?;
+        }
+        tracing::info!(tenant = %tenant, until = %hold.until, since = %hold.since, "tenant writes held");
+        self.write_holds.set(tenant, hold.clone());
+        Ok(self.standing(tenant, Some(hold)))
     }
 
     /// End `key`'s hold on `tenant`: its writes are taken again, and the
-    /// timers that fell due meanwhile fire. Err: another key holds it, as
-    /// that hold stands.
-    pub fn release_writes(&self, tenant: &TenantId, key: &str) -> Result<(), HoldStanding> {
+    /// timers that fell due meanwhile fire. The row is removed first: a
+    /// release that could not remove it changes nothing.
+    pub async fn release_writes(&self, tenant: &TenantId, key: &str) -> Result<(), HoldRefused> {
+        let _turn = self.write_holds.turn.lock().await;
         self.write_holds
-            .release(tenant, key)
-            .map_err(|hold| HoldStanding {
-                hold: Some(hold),
-                settling: self.follow_ons_settling(tenant),
-            })?;
+            .releasable(tenant, key)
+            .map_err(|other| HoldRefused::HeldByAnother(self.standing(tenant, Some(other))))?;
+        if let Some((store, _)) = self.event_journal() {
+            store
+                .delete_tenant_hold(tenant.as_str())
+                .await
+                .map_err(|error| {
+                    tracing::error!(tenant = %tenant, %error, "tenant hold row not removed; still held");
+                    HoldRefused::NotSaved(error.to_string())
+                })?;
+        }
+        self.write_holds.remove(tenant);
         tracing::info!(tenant = %tenant, "tenant writes released");
         Ok(())
     }
 
-    /// `tenant`'s hold, and what is still settling.
-    pub fn write_hold(&self, tenant: &TenantId) -> HoldStanding {
+    /// Take up again the hold `tenant`'s row keeps, if its lease has not
+    /// ended; a row whose lease ended is removed, so the next hold is a new
+    /// one. Called at boot before the tenant is served. Err: the row could
+    /// not be read.
+    pub(crate) async fn restore_write_hold(&self, tenant: &TenantId) -> Result<(), String> {
+        let Some((store, _)) = self.event_journal() else {
+            return Ok(());
+        };
+        let Some(row) = store
+            .load_tenant_hold(tenant.as_str())
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(());
+        };
+        if row.until <= sim_now() {
+            tracing::info!(tenant = %tenant, until = %row.until, "tenant hold lapsed while down; not held");
+            if let Err(error) = store.delete_tenant_hold(tenant.as_str()).await {
+                tracing::warn!(tenant = %tenant, %error, "lapsed tenant hold row not removed");
+            }
+            return Ok(());
+        }
+        tracing::info!(tenant = %tenant, until = %row.until, since = %row.since, "tenant writes still held after restart");
+        self.write_holds.set(
+            tenant,
+            WriteHold {
+                key: row.key,
+                since: row.since,
+                until: row.until,
+                reason: row.reason,
+            },
+        );
+        Ok(())
+    }
+
+    /// [`Self::restore_write_hold`] for every tenant this server serves at
+    /// boot, each tried until its row reads: a tenant served before its hold
+    /// is known could take a write the hold refuses.
+    pub(crate) async fn restore_write_holds(&self) {
+        let tenants: Vec<TenantId> = self
+            .registry
+            .read()
+            .expect("registry lock poisoned")
+            .tenant_ids()
+            .into_iter()
+            .cloned()
+            .collect();
+        for tenant in tenants {
+            let mut wait = Duration::from_millis(250);
+            while let Err(error) = self.restore_write_hold(&tenant).await {
+                tracing::error!(tenant = %tenant, %error, retry_in_ms = wait.as_millis() as u64,
+                    "tenant hold row not readable at boot; retrying before serving");
+                tokio::time::sleep(wait).await; // determinism-ok: retry backoff
+                wait = (wait * 2).min(LAST_RESTORE_WAIT);
+            }
+        }
+    }
+
+    fn standing(&self, tenant: &TenantId, hold: Option<WriteHold>) -> HoldStanding {
         HoldStanding {
-            hold: self.write_holds.get(tenant),
+            hold,
             settling: self.follow_ons_settling(tenant),
         }
+    }
+
+    /// `tenant`'s hold, and what is still settling.
+    pub fn write_hold(&self, tenant: &TenantId) -> HoldStanding {
+        self.standing(tenant, self.write_holds.get(tenant))
     }
 
     /// How many follow-on rows of `tenant`'s moves this process holds.

@@ -150,6 +150,30 @@ where
         ))
     }
 
+    fn put_tenant_hold<'a>(
+        &'a self,
+        hold: &'a temper_runtime::persistence::TenantHoldRecord,
+    ) -> EventStoreFuture<'a, Result<(), PersistenceError>> {
+        Box::pin(EventStore::put_tenant_hold(self, hold))
+    }
+
+    fn delete_tenant_hold<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> EventStoreFuture<'a, Result<(), PersistenceError>> {
+        Box::pin(EventStore::delete_tenant_hold(self, tenant))
+    }
+
+    fn load_tenant_hold<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> EventStoreFuture<
+        'a,
+        Result<Option<temper_runtime::persistence::TenantHoldRecord>, PersistenceError>,
+    > {
+        Box::pin(EventStore::load_tenant_hold(self, tenant))
+    }
+
     fn write_meaning<'a>(
         &'a self,
         tenant: &'a str,

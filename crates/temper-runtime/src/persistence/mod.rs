@@ -8,6 +8,7 @@ mod catalog_field;
 mod catalog_group;
 mod catalog_page;
 mod catalog_state;
+mod hold;
 mod meaning;
 mod secret;
 mod tombstone;
@@ -23,6 +24,7 @@ pub use catalog_page::{
     QueryFieldIndexPageQuery, event_time_key,
 };
 pub use catalog_state::{catalog_state_for_storage, catalog_state_from_storage};
+pub use hold::TenantHoldRecord;
 pub use meaning::{
     MeaningPending, MeaningRow, TEXT_RULE, fold, meaning_input, record_text, text_hash,
 };
@@ -436,6 +438,40 @@ pub trait EventStore: Send + Sync + 'static {
     ) -> impl std::future::Future<Output = Result<(), PersistenceError>> + Send {
         let _ = (tenant, entity_type, entity_id, arm_id);
         async { Ok(()) }
+    }
+
+    /// Keep `hold` as its tenant's hold row, replacing any. A store that
+    /// keeps no hold rows refuses, so no caller takes a hold a restart would
+    /// silently end.
+    fn put_tenant_hold(
+        &self,
+        hold: &TenantHoldRecord,
+    ) -> impl std::future::Future<Output = Result<(), PersistenceError>> + Send {
+        let _ = hold;
+        async {
+            Err(PersistenceError::Storage(
+                "this store keeps no tenant hold rows".to_string(),
+            ))
+        }
+    }
+
+    /// Remove `tenant`'s hold row. Idempotent.
+    fn delete_tenant_hold(
+        &self,
+        tenant: &str,
+    ) -> impl std::future::Future<Output = Result<(), PersistenceError>> + Send {
+        let _ = tenant;
+        async { Ok(()) }
+    }
+
+    /// `tenant`'s hold row, lapsed or not; None when it has none.
+    fn load_tenant_hold(
+        &self,
+        tenant: &str,
+    ) -> impl std::future::Future<Output = Result<Option<TenantHoldRecord>, PersistenceError>> + Send
+    {
+        let _ = tenant;
+        async { Ok(None) }
     }
 
     /// Write a record's meaning row outside an append (ADR-0186): the backfill for

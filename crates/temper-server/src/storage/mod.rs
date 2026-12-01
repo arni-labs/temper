@@ -274,6 +274,27 @@ impl BoxedEventStore {
             .await
     }
 
+    /// Keep `hold` as its tenant's hold row (`state::write_holds`).
+    pub async fn put_tenant_hold(
+        &self,
+        hold: &temper_runtime::persistence::TenantHoldRecord,
+    ) -> Result<(), PersistenceError> {
+        self.store.put_tenant_hold(hold).await
+    }
+
+    /// Remove `tenant`'s hold row.
+    pub async fn delete_tenant_hold(&self, tenant: &str) -> Result<(), PersistenceError> {
+        self.store.delete_tenant_hold(tenant).await
+    }
+
+    /// `tenant`'s hold row, lapsed or not.
+    pub async fn load_tenant_hold(
+        &self,
+        tenant: &str,
+    ) -> Result<Option<temper_runtime::persistence::TenantHoldRecord>, PersistenceError> {
+        self.store.load_tenant_hold(tenant).await
+    }
+
     /// Keep a record's meaning row outside an append (ADR-0186): its text, or
     /// None to remove it.
     pub async fn write_meaning(

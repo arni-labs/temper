@@ -147,6 +147,24 @@ impl EventStore for PostgresEventStore {
             .await
     }
 
+    async fn put_tenant_hold(
+        &self,
+        hold: &temper_runtime::persistence::TenantHoldRecord,
+    ) -> Result<(), PersistenceError> {
+        self.put_tenant_hold_row(hold).await
+    }
+
+    async fn delete_tenant_hold(&self, tenant: &str) -> Result<(), PersistenceError> {
+        self.delete_tenant_hold_row(tenant).await
+    }
+
+    async fn load_tenant_hold(
+        &self,
+        tenant: &str,
+    ) -> Result<Option<temper_runtime::persistence::TenantHoldRecord>, PersistenceError> {
+        self.tenant_hold_row(tenant).await
+    }
+
     async fn backfill_entity_keys(
         &self,
         tenant: &str,

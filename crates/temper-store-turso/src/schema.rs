@@ -543,6 +543,18 @@ CREATE TABLE IF NOT EXISTS state_timers (
     PRIMARY KEY(tenant, entity_type, entity_id)
 );";
 
+/// A tenant's write hold (temper-server `state::write_holds`): at most one
+/// row per tenant, read at boot so a restarted server stays held until
+/// `until`, an RFC 3339 time.
+pub const CREATE_TENANT_HOLDS_TABLE: &str = "\
+CREATE TABLE IF NOT EXISTS tenant_holds (
+    tenant TEXT PRIMARY KEY NOT NULL,
+    hold_key TEXT NOT NULL,
+    since TEXT NOT NULL,
+    until TEXT NOT NULL,
+    reason TEXT NOT NULL
+);";
+
 /// When each armed state timer falls due. NULL on a row an older release
 /// wrote, until a boot writes it.
 pub const ALTER_STATE_TIMERS_ADD_DUE_AT: &str = "ALTER TABLE state_timers ADD COLUMN due_at TEXT";
