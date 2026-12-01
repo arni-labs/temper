@@ -6,7 +6,9 @@
 //! GET, HEAD and OPTIONS), inbound webhooks (any verb), and HttpEndpoint
 //! routes (every verb but GET and HEAD). A WASM module's own request back
 //! into the API is the kernel finishing work it started, so it is let
-//! through (`WriteCaller::of_request`).
+//! through (`WriteCaller::of_request`). A write let in is admitted
+//! (`WriteHolds::admit`) until it is answered, so a hold taken meanwhile
+//! counts it in `settling`.
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -19,6 +21,7 @@ use temper_runtime::tenant::TenantId;
 use super::common::extract_tenant;
 use crate::response::odata_error;
 use crate::state::ServerState;
+use crate::state::write_holds::WriteHold;
 use crate::state::write_record::WriteCaller;
 
 /// The longest Retry-After a refused writer is told. Why 5 s: a hold ends by
@@ -27,9 +30,8 @@ use crate::state::write_record::WriteCaller;
 /// writer trying every 5 s lands within 5 s of the release.
 const RETRY_AFTER_MAX_SECS: i64 = 5;
 
-/// 503 `TenantHeld` for a write to `tenant`, if it is held now.
-pub(crate) fn held_tenant_response(state: &ServerState, tenant: &TenantId) -> Option<Response> {
-    let hold = state.write_holds.get(tenant)?;
+/// 503 `TenantHeld` for a write refused by `hold`.
+pub(crate) fn held_response(hold: &WriteHold) -> Response {
     let seconds = (hold.until - sim_now())
         .num_seconds()
         .clamp(1, RETRY_AFTER_MAX_SECS);
@@ -38,7 +40,7 @@ pub(crate) fn held_tenant_response(state: &ServerState, tenant: &TenantId) -> Op
     if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
-    Some(response)
+    response
 }
 
 /// Refuse a `/tdata` write from outside the kernel to a held tenant. The
@@ -64,11 +66,10 @@ pub(crate) async fn refuse_held_writes(
         Some(context) => Some(context.tenant().clone()),
         None => extract_tenant(request.headers(), &state).ok(),
     };
-    if let Some(tenant) = tenant
-        && let Some(response) = held_tenant_response(&state, &tenant)
-    {
-        return response;
-    }
+    let _admitted = match tenant.map(|tenant| state.write_holds.admit(&tenant)) {
+        Some(Err(hold)) => return held_response(&hold),
+        admitted => admitted,
+    };
     next.run(request).await
 }
 
@@ -84,10 +85,9 @@ pub(crate) async fn refuse_held_webhooks(
         .strip_prefix("/webhooks/")
         .and_then(|rest| rest.split('/').next())
         .map(TenantId::new);
-    if let Some(tenant) = tenant
-        && let Some(response) = held_tenant_response(&state, &tenant)
-    {
-        return response;
-    }
+    let _admitted = match tenant.map(|tenant| state.write_holds.admit(&tenant)) {
+        Some(Err(hold)) => return held_response(&hold),
+        admitted => admitted,
+    };
     next.run(request).await
 }

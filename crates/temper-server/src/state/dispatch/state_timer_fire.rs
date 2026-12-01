@@ -78,11 +78,18 @@ impl ServerState {
             loop {
                 due.wait_until(due_at).await;
                 // A held tenant's timer fires once its hold ends, late
-                // (`write_holds`).
-                state.write_holds.wait_released(&timer.tenant).await;
-                let permit = match &gate {
-                    Some(gate) => gate.clone().acquire_owned().await.ok(),
-                    None => None,
+                // (`write_holds`). The tenant may be held while the timer
+                // waits for the gate, so it is admitted once it has it, and
+                // counted in the hold's settling until its move is answered.
+                let (permit, admitted) = loop {
+                    state.write_holds.wait_released(&timer.tenant).await;
+                    let permit = match &gate {
+                        Some(gate) => gate.clone().acquire_owned().await.ok(),
+                        None => None,
+                    };
+                    if let Ok(admitted) = state.write_holds.admit(&timer.tenant) {
+                        break (permit, admitted);
+                    }
                 };
                 let span = crate::trace_context::runtime_work_span!(
                     armed_by,
@@ -104,6 +111,7 @@ impl ServerState {
                 // The dispatch awaited the store answer and ran the normal
                 // post-commit pipeline. No fire write survives this permit.
                 drop(permit);
+                drop(admitted);
                 let (wait, reason) = match fired {
                     Fired::Ended => break,
                     Fired::Withheld => {

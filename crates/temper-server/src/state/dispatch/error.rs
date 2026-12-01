@@ -73,6 +73,12 @@ pub enum DispatchError {
     #[error("{0}")]
     StoreUnavailable(String),
 
+    /// The tenant was held (`state::write_holds`) by the time an outside
+    /// move came to commit. Answered 503 `TenantHeld`, so the caller tries
+    /// again once the hold ends.
+    #[error("{}", .0.reason)]
+    TenantHeld(Box<crate::state::write_holds::WriteHold>),
+
     /// An internal error (serialization, persistence, unexpected state).
     #[error("{0}")]
     Internal(String),
@@ -137,6 +143,7 @@ impl DispatchError {
             | Self::StaleWrite(_)
             | Self::Conflict(_)
             | Self::StoreUnavailable(_)
+            | Self::TenantHeld(_)
             | Self::Internal(_) => false,
         }
     }

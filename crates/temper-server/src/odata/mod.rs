@@ -29,7 +29,7 @@ mod write_key;
 pub(crate) use bindings::check_bound_action;
 pub(crate) use common::resolve_entity_type;
 pub use content_addressed::handle_blob_ingest_raw;
-pub(crate) use held_tenant::{held_tenant_response, refuse_held_webhooks, refuse_held_writes};
+pub(crate) use held_tenant::{held_response, refuse_held_webhooks, refuse_held_writes};
 pub use read::handle_hints;
 pub use read::handle_metadata;
 pub use read::handle_odata_get;

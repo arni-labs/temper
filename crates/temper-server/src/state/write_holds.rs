@@ -11,6 +11,16 @@
 //! in flight, so a caller that copies the tenant's records starts once that
 //! is none.
 //!
+//! A write is admitted ([`WriteHolds::admit`]) under the same lock a hold is
+//! taken under, and counted until it ends: an outside request from where it
+//! comes in until it is answered, a timer's or scheduled action's fire from
+//! when it has its gate until its move is answered. So every write either
+//! is refused, or began before the hold and is counted in its `settling`
+//! until it has committed or failed. An outside move admitted before the
+//! hold looks again where it is handed to its record to commit, and is
+//! refused there if the tenant is held by then
+//! (`DispatchError::TenantHeld`).
+//!
 //! The hold is a lease: it is held while the clock is before its end, so it
 //! lapses by itself when its caller stops renewing, and no caller that dies
 //! leaves a tenant held. It is kept with the tenant's data (one row per
@@ -21,7 +31,7 @@
 //! was down is over, and the next hold is a new one.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -62,6 +72,9 @@ pub struct WriteHold {
 #[derive(Debug, Default)]
 pub struct WriteHolds {
     held: Mutex<BTreeMap<TenantId, WriteHold>>,
+    /// Writes admitted per tenant and not yet ended. Taken only with `held`
+    /// locked first, so admitting and holding are ordered.
+    in_flight: Mutex<BTreeMap<TenantId, usize>>,
     released: Notify,
     /// One hold or release at a time, so the stored row and `held` change in
     /// the same order.
@@ -129,6 +142,37 @@ impl WriteHolds {
         Ok(hold)
     }
 
+    /// Admit one write to `tenant`, counted until the answer is dropped: Err,
+    /// as the hold stands, when the tenant is held. Checked and counted under
+    /// the lock a hold is taken under, so a write admitted before a hold is
+    /// in the `settling` that hold answers.
+    pub(crate) fn admit(self: &Arc<Self>, tenant: &TenantId) -> Result<Admitted, WriteHold> {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hold) = held.get(tenant).filter(|hold| hold.until > sim_now()) {
+            return Err(hold.clone());
+        }
+        *self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(tenant.clone())
+            .or_default() += 1;
+        Ok(Admitted {
+            holds: self.clone(),
+            tenant: tenant.clone(),
+        })
+    }
+
+    /// Writes admitted to `tenant` and not yet ended.
+    fn in_flight(&self, tenant: &TenantId) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(tenant)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Make `hold` `tenant`'s hold here.
     fn set(&self, tenant: &TenantId, hold: WriteHold) {
         self.held
@@ -174,14 +218,39 @@ impl WriteHolds {
     }
 }
 
+/// One write admitted to a tenant ([`WriteHolds::admit`]), counted in its
+/// `settling` until dropped.
+#[derive(Debug)]
+pub(crate) struct Admitted {
+    holds: Arc<WriteHolds>,
+    tenant: TenantId,
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .holds
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = in_flight.get_mut(&self.tenant) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                in_flight.remove(&self.tenant);
+            }
+        }
+    }
+}
+
 /// A tenant's hold as its caller sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoldStanding {
     /// The hold, if the tenant is held.
     pub hold: Option<WriteHold>,
-    /// The kernel's follow-on work for the tenant still in flight in this
-    /// process: moves committed before the hold whose reactions, children
-    /// or module calls (and their answers) have not settled.
+    /// The tenant's writes still in flight in this process: writes admitted
+    /// before the hold and not yet answered (outside requests, timer and
+    /// scheduled fires), and moves committed before it whose reactions,
+    /// children or module calls (and their answers) have not settled.
     pub settling: usize,
 }
 
@@ -305,7 +374,7 @@ impl ServerState {
     fn standing(&self, tenant: &TenantId, hold: Option<WriteHold>) -> HoldStanding {
         HoldStanding {
             hold,
-            settling: self.follow_ons_settling(tenant),
+            settling: self.write_holds.in_flight(tenant) + self.follow_ons_settling(tenant),
         }
     }
 

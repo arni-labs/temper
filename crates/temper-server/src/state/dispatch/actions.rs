@@ -622,6 +622,13 @@ impl crate::state::ServerState {
             }
         };
         let _ = admission_was_capped; // reserved for active-permits gauge
+        // An outside move admitted before its tenant was held looks again
+        // here, where it is handed to its record to commit (`write_holds`).
+        if caller == WriteCaller::Outside
+            && let Some(hold) = self.write_holds.get(tenant)
+        {
+            return Err(DispatchError::TenantHeld(Box::new(hold)));
+        }
         // ADR-0048: wrap the ask in a bounded retry that classifies
         // transient (AskTimeout / MailboxFull) vs permanent failures.
         let policy = self.dispatch_retry_policy();

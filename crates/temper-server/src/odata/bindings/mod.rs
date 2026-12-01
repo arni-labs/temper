@@ -278,6 +278,10 @@ pub(super) async fn dispatch_bound_action(
                 action_span.set_status(Status::error(reason.clone()));
                 crate::write_health::store_unavailable(&reason)
             }
+            Err(DispatchError::TenantHeld(hold)) => {
+                action_span.set_status(Status::error("TenantHeld"));
+                crate::odata::held_response(&hold)
+            }
             // ADR-0048: transient exhaustion → 503 Retry-After so clients and
             // proxies back off instead of paging someone.
             Err(e @ DispatchError::Transient { .. }) => {

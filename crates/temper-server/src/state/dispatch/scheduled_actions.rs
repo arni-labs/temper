@@ -327,6 +327,12 @@ impl ServerState {
                     Some(gate) => gate.clone().acquire_owned().await.ok(),
                     None => None,
                 };
+                // Held while it waited for the gate: wait for the release
+                // again. Admitted, it counts in the hold's settling until its
+                // move is answered (`write_holds`).
+                let Ok(_admitted) = self.write_holds.admit(&timer.tenant) else {
+                    continue;
+                };
                 let fire = TimerFire {
                     tenant: &timer.tenant,
                     entity_type: &timer.entity_type,
