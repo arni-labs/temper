@@ -93,6 +93,10 @@ pub fn build_routes(state: ServerState) -> Router {
         )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
+            odata::refuse_held_writes,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
             odata::refuse_unavailable_tenant,
         ))
         // Outermost here, so a refused write's answer names its key too.
@@ -113,7 +117,10 @@ pub fn build_routes(state: ServerState) -> Router {
         // request (ADR-0182).
         .route(
             "/webhooks/{tenant}/{*path}",
-            any(webhook_receiver::handle_webhook),
+            any(webhook_receiver::handle_webhook).layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                odata::refuse_held_webhooks,
+            )),
         )
         .route(
             "/_internal/blobs/{*path}",
@@ -236,6 +243,13 @@ pub async fn http_endpoint_fallback(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let tenant_id = authenticated.tenant().clone();
+    // A route reached from outside runs its module, whose writes come back
+    // as the kernel's, so a held tenant refuses it here (`odata::held_tenant`).
+    if !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD)
+        && let Some(response) = odata::held_tenant_response(&state, &tenant_id)
+    {
+        return response;
+    }
     let route = if let Some(Extension(admitted)) = admitted {
         let Some(matched) = admitted.into_matched(&tenant_id, method.as_str(), uri.path()) else {
             tracing::warn!(tenant = %tenant_id, "HttpEndpoint admission binding mismatch");

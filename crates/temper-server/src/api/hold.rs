@@ -1,20 +1,23 @@
 //! A tenant's write hold over HTTP (`state::write_holds`).
 //!
-//! - `PUT    /api/tenants/{tenant}/hold` `{"lease_ms": n, "reason": "..."}`: hold
-//!   the tenant's writes for the lease, or renew the hold.
+//! - `PUT    /api/tenants/{tenant}/hold` `{"key": "...", "lease_ms": n, "reason": "..."}`:
+//!   hold the tenant's writes under `key` for the lease, or renew `key`'s hold.
 //! - `GET    /api/tenants/{tenant}/hold`: the hold, if any.
-//! - `DELETE /api/tenants/{tenant}/hold`: end the hold now (also when none).
+//! - `DELETE /api/tenants/{tenant}/hold?key=...`: end `key`'s hold now (also
+//!   when there is none).
 //!
-//! Each answers 200 `{"held_until": <iso or null>, "reason": <text or null>,
-//! "settling": n}`, where `settling` counts the kernel's follow-on work for the
-//! tenant still in flight. Cedar decides who may: the `HoldWrites` action on
-//! the `TenantHold` resource, which the platform holds (System, Admin or a
-//! verified operator) and a tenant's own policy may grant.
+//! Each answers 200 `{"held": bool, "key": "...", "until": "<iso>", "reason":
+//! "...", "settling": n}` (empty strings when not held), where `settling`
+//! counts the kernel's follow-on work for the tenant still in flight. A hold
+//! or release while another key holds the tenant answers 409
+//! `HeldByAnother` and changes nothing. Cedar decides who may: the
+//! `HoldWrites` action on the `TenantHold` resource, which the platform holds
+//! (System, Admin or a verified operator) and a tenant's own policy may grant.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use axum::extract::{FromRequestParts, Path, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
@@ -26,8 +29,12 @@ use crate::authz::{
     ResourceAuthorization, require_authenticated_context, require_resource_authorization,
     require_tenant_match,
 };
+use crate::response::odata_error;
 use crate::state::ServerState;
 use crate::state::write_holds::HoldStanding;
+
+/// The longest key a hold takes: a caller's id for its own hold.
+const MAX_KEY_CHARS: usize = 200;
 
 /// A caller Cedar lets hold the tenant in the path.
 pub(super) struct HoldAuthed(TenantId);
@@ -67,27 +74,59 @@ impl FromRequestParts<ServerState> for HoldAuthed {
 /// A hold's body.
 #[derive(Deserialize)]
 pub(super) struct HoldBody {
+    key: String,
     lease_ms: u64,
     reason: String,
 }
 
+/// A release's query.
+#[derive(Deserialize)]
+pub(super) struct ReleaseQuery {
+    key: String,
+}
+
+fn bad_key(key: &str) -> Option<Response> {
+    let key = key.trim();
+    (key.is_empty() || key.chars().count() > MAX_KEY_CHARS).then(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("A hold takes a key of 1 to {MAX_KEY_CHARS} characters"),
+        )
+            .into_response()
+    })
+}
+
 fn answer(standing: HoldStanding) -> Response {
-    let (until, reason) = match standing.hold {
-        Some(hold) => (
-            serde_json::Value::String(hold.until.to_rfc3339()),
-            serde_json::Value::String(hold.reason),
-        ),
-        None => (serde_json::Value::Null, serde_json::Value::Null),
-    };
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({
-            "held_until": until,
-            "reason": reason,
+    let body = match standing.hold {
+        Some(hold) => serde_json::json!({
+            "held": true,
+            "key": hold.key,
+            "until": hold.until.to_rfc3339(),
+            "reason": hold.reason,
             "settling": standing.settling,
-        })),
+        }),
+        None => serde_json::json!({
+            "held": false,
+            "key": "",
+            "until": "",
+            "reason": "",
+            "settling": standing.settling,
+        }),
+    };
+    (StatusCode::OK, axum::Json(body)).into_response()
+}
+
+fn held_by_another(standing: HoldStanding) -> Response {
+    let until = standing
+        .hold
+        .map(|hold| hold.until.to_rfc3339())
+        .unwrap_or_default();
+    odata_error(
+        StatusCode::CONFLICT,
+        "HeldByAnother",
+        &format!("Another key holds this tenant's writes until {until}"),
     )
-        .into_response()
+    .into_response()
 }
 
 /// `PUT /api/tenants/{tenant}/hold`.
@@ -96,6 +135,9 @@ pub(super) async fn handle_put_hold(
     HoldAuthed(tenant): HoldAuthed,
     axum::Json(body): axum::Json<HoldBody>,
 ) -> Response {
+    if let Some(refusal) = bad_key(&body.key) {
+        return refusal;
+    }
     if body.lease_ms == 0 || body.reason.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -103,11 +145,15 @@ pub(super) async fn handle_put_hold(
         )
             .into_response();
     }
-    answer(state.hold_writes(
+    match state.hold_writes(
         &tenant,
+        body.key.trim(),
         Duration::from_millis(body.lease_ms),
         body.reason.trim(),
-    ))
+    ) {
+        Ok(standing) => answer(standing),
+        Err(other) => held_by_another(other),
+    }
 }
 
 /// `GET /api/tenants/{tenant}/hold`.
@@ -118,11 +164,17 @@ pub(super) async fn handle_get_hold(
     answer(state.write_hold(&tenant))
 }
 
-/// `DELETE /api/tenants/{tenant}/hold`.
+/// `DELETE /api/tenants/{tenant}/hold?key=...`.
 pub(super) async fn handle_delete_hold(
     State(state): State<ServerState>,
     HoldAuthed(tenant): HoldAuthed,
+    Query(query): Query<ReleaseQuery>,
 ) -> Response {
-    state.release_writes(&tenant);
-    answer(state.write_hold(&tenant))
+    if let Some(refusal) = bad_key(&query.key) {
+        return refusal;
+    }
+    match state.release_writes(&tenant, query.key.trim()) {
+        Ok(()) => answer(state.write_hold(&tenant)),
+        Err(other) => held_by_another(other),
+    }
 }

@@ -36,7 +36,9 @@ use temper_authz::{AuthenticatedRequestContext, SecurityContext};
 use temper_runtime::ActorSystem;
 use temper_runtime::scheduler::{DeterministicIdGen, DeterministicRng, install_sim_context};
 use temper_runtime::tenant::TenantId;
-use temper_server::registry::SpecRegistry;
+use temper_server::registry::{
+    EntityLevelSummary, EntityVerificationResult, SpecRegistry, VerificationStatus,
+};
 use temper_server::request_context::AgentContext;
 use temper_server::{ServerState, StorageStack, build_router};
 use temper_spec::csdl::parse_csdl;
@@ -115,6 +117,21 @@ fn server(store: &SimEventStore, tenants: &[&TenantId], name: &str) -> ServerSta
     for tenant in tenants {
         let csdl = parse_csdl(CSDL).expect("CSDL parses");
         registry.register_tenant((*tenant).clone(), csdl, CSDL.to_string(), &[("Job", JOB)]);
+        // OData writes pass the verification gate; this test is about the hold.
+        registry.set_verification_status(
+            tenant,
+            "Job",
+            VerificationStatus::Completed(EntityVerificationResult {
+                all_passed: true,
+                levels: vec![EntityLevelSummary {
+                    level: "L0 SMT".to_string(),
+                    passed: true,
+                    summary: "OK".to_string(),
+                    details: None,
+                }],
+                verified_at: "2026-01-01T00:00:00Z".to_string(),
+            }),
+        );
     }
     let mut state = ServerState::from_registry(ActorSystem::new(name), registry);
     state.set_storage_stack(StorageStack::from_sim(store.clone(), None));
@@ -187,17 +204,36 @@ async fn request(
     )
 }
 
-async fn hold(state: &ServerState, tenant: &TenantId, lease: Duration) -> Value {
+/// The key the copy's caller holds the tenant under.
+const KEY: &str = "switch-1";
+
+async fn hold(
+    state: &ServerState,
+    tenant: &TenantId,
+    key: &str,
+    lease: Duration,
+) -> (StatusCode, Value) {
     let (status, _, body) = request(
         state,
         tenant,
         Method::PUT,
         &format!("/api/tenants/{tenant}/hold"),
-        Some(json!({ "lease_ms": lease.as_millis() as u64, "reason": REASON })),
+        Some(json!({ "key": key, "lease_ms": lease.as_millis() as u64, "reason": REASON })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "hold {tenant}: {body}");
-    body
+    (status, body)
+}
+
+async fn release(state: &ServerState, tenant: &TenantId, key: &str) -> (StatusCode, Value) {
+    let (status, _, body) = request(
+        state,
+        tenant,
+        Method::DELETE,
+        &format!("/api/tenants/{tenant}/hold?key={key}"),
+        None,
+    )
+    .await;
+    (status, body)
 }
 
 async fn act(state: &ServerState, tenant: &TenantId, id: &str, action: &str) {
@@ -299,10 +335,11 @@ fn dst_a_held_tenant_writes_nothing_and_fires_each_due_timer_once_after() {
                 act(&state, tenant, "wait", "Start").await;
                 act(&state, tenant, "plan", "Plan").await;
             }
-            let first = hold(&state, &held, lease).await;
+            let (code, first) = hold(&state, &held, KEY, lease).await;
+            assert_eq!(code, StatusCode::OK, "{trace}: hold: {first}");
             assert!(
-                first["held_until"].is_string(),
-                "{trace}: the hold answers its end: {first}"
+                first["held"] == json!(true) && first["key"] == json!(KEY),
+                "{trace}: the hold answers whose it is: {first}"
             );
             assert_eq!(
                 first["settling"],
@@ -311,7 +348,26 @@ fn dst_a_held_tenant_writes_nothing_and_fires_each_due_timer_once_after() {
             );
 
             advance_to(t0 + renewed_at).await;
-            hold(&state, &held, lease).await;
+            let (code, body) = hold(&state, &held, KEY, lease).await;
+            assert_eq!(code, StatusCode::OK, "{trace}: renew: {body}");
+            // Another key neither takes nor ends the hold.
+            let (code, body) = hold(&state, &held, "switch-2", lease).await;
+            assert_eq!(
+                code,
+                StatusCode::CONFLICT,
+                "{trace}: another key held: {body}"
+            );
+            assert_eq!(
+                body["error"]["code"],
+                json!("HeldByAnother"),
+                "{trace}: {body}"
+            );
+            let (code, body) = release(&state, &held, "switch-2").await;
+            assert_eq!(
+                code,
+                StatusCode::CONFLICT,
+                "{trace}: another key released: {body}"
+            );
 
             advance_to(t0 + probe_at).await;
             check_held(&state, &held, &free, &trace).await;
@@ -361,16 +417,9 @@ fn dst_a_held_tenant_writes_nothing_and_fires_each_due_timer_once_after() {
             }
             if released {
                 advance_to(t0 + ends_at).await;
-                let (code, _, body) = request(
-                    &state,
-                    &held,
-                    Method::DELETE,
-                    &format!("/api/tenants/{held}/hold"),
-                    None,
-                )
-                .await;
+                let (code, body) = release(&state, &held, KEY).await;
                 assert_eq!(code, StatusCode::OK, "{trace}: release: {body}");
-                assert!(body["held_until"].is_null(), "{trace}: released: {body}");
+                assert_eq!(body["held"], json!(false), "{trace}: released: {body}");
             }
             advance_to(t0 + ends_at + STEP).await;
             assert_eq!(

@@ -40,6 +40,9 @@ pub const MAX_HOLD_REASON_CHARS: usize = 500;
 /// One tenant's hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteHold {
+    /// Whose hold it is: only the same key renews or releases it, so a caller
+    /// whose hold lapsed cannot end another's that came after.
+    pub key: String,
     /// When the lease ends unless it is renewed.
     pub until: DateTime<Utc>,
     /// What a refused writer is told.
@@ -51,6 +54,12 @@ pub struct WriteHold {
 pub struct WriteHolds {
     held: Mutex<BTreeMap<TenantId, WriteHold>>,
     released: Notify,
+}
+
+/// The lease's end from now, at most [`MAX_HOLD_LEASE`] away.
+fn lease_end(lease: Duration) -> DateTime<Utc> {
+    let lease = lease.min(MAX_HOLD_LEASE);
+    sim_now() + chrono::Duration::from_std(lease).unwrap_or_else(|_| chrono::Duration::zero())
 }
 
 impl WriteHolds {
@@ -65,33 +74,65 @@ impl WriteHolds {
         None
     }
 
-    /// Hold `tenant` for `lease` (at most [`MAX_HOLD_LEASE`]) from now, or
-    /// renew its hold; the reason is replaced.
-    pub fn hold(&self, tenant: &TenantId, lease: Duration, reason: &str) -> WriteHold {
-        let lease = lease.min(MAX_HOLD_LEASE);
+    /// Hold `tenant` under `key` for `lease` from now, or renew the hold
+    /// `key` has; the reason is replaced. A hold under another key is
+    /// left as it is and answered as the error.
+    pub fn hold(
+        &self,
+        tenant: &TenantId,
+        key: &str,
+        lease: Duration,
+        reason: &str,
+    ) -> Result<WriteHold, WriteHold> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(other) = held.get(tenant)
+            && other.until > sim_now()
+            && other.key != key
+        {
+            return Err(other.clone());
+        }
         let hold = WriteHold {
-            until: sim_now()
-                + chrono::Duration::from_std(lease).unwrap_or_else(|_| chrono::Duration::zero()),
+            key: key.to_string(),
+            until: lease_end(lease),
             reason: reason.chars().take(MAX_HOLD_REASON_CHARS).collect(),
         };
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tenant.clone(), hold.clone());
-        hold
+        held.insert(tenant.clone(), hold.clone());
+        Ok(hold)
     }
 
-    /// End `tenant`'s hold now, and wake whatever waits on it. Ending a hold
-    /// that is not there does nothing.
-    pub fn release(&self, tenant: &TenantId) {
-        let removed = self
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(tenant)
-            .is_some();
-        if removed {
-            self.released.notify_waiters();
+    /// End `tenant`'s hold under `key` now, and wake whatever waits on it.
+    /// Ending a hold that is not there does nothing; a hold under another
+    /// key is left as it is and answered as the error.
+    pub fn release(&self, tenant: &TenantId, key: &str) -> Result<(), WriteHold> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.get(tenant) {
+            Some(other) if other.until > sim_now() && other.key != key => Err(other.clone()),
+            Some(_) => {
+                held.remove(tenant);
+                drop(held);
+                self.released.notify_waiters();
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Wait until `tenant` is not held: released, or its lease ended.
+    pub(crate) async fn wait_released(&self, tenant: &TenantId) {
+        loop {
+            // Listen before reading the hold, so a release in between is not
+            // missed.
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            let Some(hold) = self.get(tenant) else {
+                return;
+            };
+            let left = (hold.until - sim_now()).to_std().unwrap_or_default();
+            tokio::select! {
+                _ = tokio::time::sleep(left) => {} // determinism-ok: a lease's end on the timer clock
+                _ = released => {}
+            }
         }
     }
 }
@@ -108,21 +149,39 @@ pub struct HoldStanding {
 }
 
 impl ServerState {
-    /// Hold `tenant`'s writes for `lease`, or renew the hold.
-    pub fn hold_writes(&self, tenant: &TenantId, lease: Duration, reason: &str) -> HoldStanding {
-        let hold = self.write_holds.hold(tenant, lease, reason);
-        tracing::info!(tenant = %tenant, until = %hold.until, "tenant writes held");
-        HoldStanding {
+    /// Hold `tenant`'s writes under `key` for `lease`, or renew `key`'s
+    /// hold. Err: another key holds it, as that hold stands.
+    pub fn hold_writes(
+        &self,
+        tenant: &TenantId,
+        key: &str,
+        lease: Duration,
+        reason: &str,
+    ) -> Result<HoldStanding, HoldStanding> {
+        let standing = |hold| HoldStanding {
             hold: Some(hold),
             settling: self.follow_ons_settling(tenant),
-        }
+        };
+        let hold = self
+            .write_holds
+            .hold(tenant, key, lease, reason)
+            .map_err(standing)?;
+        tracing::info!(tenant = %tenant, until = %hold.until, "tenant writes held");
+        Ok(standing(hold))
     }
 
-    /// End `tenant`'s hold: its writes are taken again, and the timers that
-    /// fell due meanwhile fire.
-    pub fn release_writes(&self, tenant: &TenantId) {
-        self.write_holds.release(tenant);
+    /// End `key`'s hold on `tenant`: its writes are taken again, and the
+    /// timers that fell due meanwhile fire. Err: another key holds it, as
+    /// that hold stands.
+    pub fn release_writes(&self, tenant: &TenantId, key: &str) -> Result<(), HoldStanding> {
+        self.write_holds
+            .release(tenant, key)
+            .map_err(|hold| HoldStanding {
+                hold: Some(hold),
+                settling: self.follow_ons_settling(tenant),
+            })?;
         tracing::info!(tenant = %tenant, "tenant writes released");
+        Ok(())
     }
 
     /// `tenant`'s hold, and what is still settling.

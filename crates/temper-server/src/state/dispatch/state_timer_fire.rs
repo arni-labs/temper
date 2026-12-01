@@ -77,6 +77,9 @@ impl ServerState {
             // determinism-ok: timer work on the runtime's scheduler
             loop {
                 due.wait_until(due_at).await;
+                // A held tenant's timer fires once its hold ends, late
+                // (`write_holds`).
+                state.write_holds.wait_released(&timer.tenant).await;
                 let permit = match &gate {
                     Some(gate) => gate.clone().acquire_owned().await.ok(),
                     None => None,

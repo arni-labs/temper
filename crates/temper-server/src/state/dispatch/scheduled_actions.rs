@@ -308,6 +308,9 @@ impl ServerState {
         // keep (`timer_standing`), taken before that attempt.
         let mut answered: Option<AgentContext> = None;
         loop {
+            // A held tenant's scheduled action fires once its hold ends, late
+            // (`write_holds`).
+            self.write_holds.wait_released(&timer.tenant).await;
             // Recover a move that already committed before asking whether
             // another attempt may run. Its successors are owed even if that
             // move itself changed the standing that allowed its setter to read.
