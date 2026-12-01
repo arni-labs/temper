@@ -10,6 +10,7 @@ mod decisions_access;
 mod decisions_get;
 mod files;
 mod hold;
+mod pending_work;
 mod policies;
 mod repl;
 mod secrets;
@@ -26,7 +27,8 @@ use temper_authz::{AuthenticatedRequestContext, SecurityContext};
 use temper_runtime::tenant::TenantId;
 
 use crate::authz::{
-    DenialInput, record_authz_denial, require_authenticated_context, require_tenant_match,
+    DenialInput, ResourceAuthorization, record_authz_denial, require_authenticated_context,
+    require_resource_authorization, require_tenant_match,
 };
 use crate::state::ServerState;
 
@@ -128,6 +130,10 @@ pub fn build_api_router() -> Router<ServerState> {
                 .get(hold::handle_get_hold)
                 .delete(hold::handle_delete_hold),
         )
+        .route(
+            "/tenants/{tenant}/pending-work",
+            get(pending_work::handle_get_pending_work),
+        )
         // Policy CRUD
         .route(
             "/tenants/{tenant}/policies",
@@ -196,6 +202,38 @@ pub fn build_api_router() -> Router<ServerState> {
             "/agents/{agent_id}/stream",
             get(decisions::handle_agent_progress_stream),
         )
+}
+
+/// The tenant in the path (the route's only parameter), if the caller is
+/// authenticated for it and Cedar permits them `action` on its `resource_type`.
+async fn permitted_tenant(
+    parts: &mut Parts,
+    state: &ServerState,
+    action: &str,
+    resource_type: &str,
+) -> Result<TenantId, axum::response::Response> {
+    let Path(tenant) = Path::<String>::from_request_parts(parts, state)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let authenticated =
+        require_authenticated_context(parts.extensions.get::<AuthenticatedRequestContext>())
+            .map_err(IntoResponse::into_response)?;
+    require_tenant_match(authenticated, &tenant).map_err(IntoResponse::into_response)?;
+    require_resource_authorization(
+        state,
+        authenticated,
+        ResourceAuthorization {
+            action,
+            resource_type,
+            resource_id: &tenant,
+            resource_attrs: std::collections::BTreeMap::from([(
+                "tenant".to_string(),
+                serde_json::Value::String(tenant.clone()),
+            )]),
+        },
+    )
+    .map_err(IntoResponse::into_response)?;
+    Ok(authenticated.tenant().clone())
 }
 
 /// Authorize a policy management request against Cedar policies.

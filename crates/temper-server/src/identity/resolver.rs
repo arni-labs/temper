@@ -283,6 +283,7 @@ impl IdentityResolver {
             subject: claims.sub.clone(),
             auth_generation: claims.auth_generation.unwrap_or(0),
             grant_id: claims.grant_id.clone().filter(|grant| !grant.is_empty()),
+            agent_credential_id: None,
         };
         if credential_revoked(state, tenant, &credential)
             .await?

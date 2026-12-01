@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use temper_runtime::tenant::TenantId;
 
 /// The kind of principal making the request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PrincipalKind {
     /// A human customer.
     Customer,

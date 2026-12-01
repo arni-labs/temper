@@ -119,6 +119,7 @@ async fn valid_token_resolves_to_verified_agent_acting_for_human() {
             subject: Some("human-e2e".to_string()),
             auth_generation: 3,
             grant_id: Some("grant-e2e".to_string()),
+            agent_credential_id: None,
         })
     );
 }

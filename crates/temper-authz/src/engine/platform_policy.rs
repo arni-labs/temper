@@ -88,6 +88,13 @@ when {{ {authority} }};
 permit(principal, action == Action::"HoldWrites", resource is TenantHold)
 when {{ {authority} }};
 
+// What a tenant's saved timers, schedules and follow-ons are (temper-server
+// `api::pending_work`); the platform reads it, and a tenant's own policy may
+// let others.
+@id("system-platform:pending-work-permit")
+permit(principal, action == Action::"ListPendingWork", resource is PendingWork)
+when {{ {authority} }};
+
 @id("system-platform:protect-http-endpoint-management")
 forbid(principal, action in [Action::"create", Action::"Create", Action::"update", Action::"delete", Action::"Pause", Action::"Resume", Action::"Delete"], resource is HttpEndpoint)
 unless {{ {authority} }};

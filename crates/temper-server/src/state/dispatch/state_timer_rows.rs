@@ -419,7 +419,10 @@ impl ServerState {
 
     /// The declared timeouts of each of `tenants` the registry holds.
     /// Tenants without any are left out.
-    fn declared_state_timeouts(&self, tenants: &[TenantId]) -> Vec<(TenantId, DeclaredTimeouts)> {
+    pub(super) fn declared_state_timeouts(
+        &self,
+        tenants: &[TenantId],
+    ) -> Vec<(TenantId, DeclaredTimeouts)> {
         let registry = self.registry.read().expect("registry lock poisoned");
         let mut declared = Vec::new();
         for tenant in tenants.iter().filter(|t| registry.get_tenant(t).is_some()) {

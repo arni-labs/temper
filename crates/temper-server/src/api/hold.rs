@@ -20,21 +20,16 @@
 //! `HoldWrites` action on the `TenantHold` resource, which the platform holds
 //! (System, Admin or a verified operator) and a tenant's own policy may grant.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
-use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::extract::{FromRequestParts, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use temper_authz::AuthenticatedRequestContext;
 use temper_runtime::tenant::TenantId;
 
-use crate::authz::{
-    ResourceAuthorization, require_authenticated_context, require_resource_authorization,
-    require_tenant_match,
-};
+use super::permitted_tenant;
 use crate::response::odata_error;
 use crate::state::ServerState;
 use crate::state::write_holds::{HoldRefused, HoldStanding};
@@ -52,28 +47,9 @@ impl FromRequestParts<ServerState> for HoldAuthed {
         parts: &mut Parts,
         state: &ServerState,
     ) -> Result<Self, Self::Rejection> {
-        let Path(tenant) = Path::<String>::from_request_parts(parts, state)
+        permitted_tenant(parts, state, "HoldWrites", "TenantHold")
             .await
-            .map_err(IntoResponse::into_response)?;
-        let authenticated =
-            require_authenticated_context(parts.extensions.get::<AuthenticatedRequestContext>())
-                .map_err(IntoResponse::into_response)?;
-        require_tenant_match(authenticated, &tenant).map_err(IntoResponse::into_response)?;
-        require_resource_authorization(
-            state,
-            authenticated,
-            ResourceAuthorization {
-                action: "HoldWrites",
-                resource_type: "TenantHold",
-                resource_id: &tenant,
-                resource_attrs: BTreeMap::from([(
-                    "tenant".to_string(),
-                    serde_json::Value::String(tenant.clone()),
-                )]),
-            },
-        )
-        .map_err(IntoResponse::into_response)?;
-        Ok(Self(authenticated.tenant().clone()))
+            .map(Self)
     }
 }
 

@@ -154,6 +154,7 @@ mod tests {
             subject: Some("user-1".to_string()),
             auth_generation: 2,
             grant_id: Some("grant-1".to_string()),
+            agent_credential_id: None,
         };
         let setter = AgentContext {
             security_ctx: Some(agent().with_credential(Some(credential.clone()))),
@@ -167,6 +168,32 @@ mod tests {
             assert_eq!(
                 fired_as.security_ctx.and_then(|ctx| ctx.credential),
                 Some(credential.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_callers_credential_id_is_kept_when_the_caller_is_saved_again() {
+        let setter = AgentContext {
+            security_ctx: Some(agent()),
+            ..AgentContext::default()
+        };
+        let mut saved: serde_json::Value =
+            serde_json::from_str(&encode_armed_by(&setter).unwrap()).unwrap();
+        saved["security_ctx"]["credential"] = serde_json::json!({
+            "subject": null, "auth_generation": 0, "grant_id": null,
+            "agent_credential_id": "credential-1",
+        });
+        let caller = decode_armed_by(&saved.to_string()).unwrap();
+        for again in [
+            encode_armed_by(&caller).unwrap(),
+            encode_scheduled_armed_by(&caller).unwrap(),
+            encode_call_armed_by(&caller, uuid::Uuid::nil()).unwrap(),
+        ] {
+            let again: serde_json::Value = serde_json::from_str(&again).unwrap();
+            assert_eq!(
+                again["security_ctx"]["credential"]["agent_credential_id"],
+                "credential-1"
             );
         }
     }

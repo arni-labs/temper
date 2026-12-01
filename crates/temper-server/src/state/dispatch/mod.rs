@@ -32,6 +32,7 @@ mod outside_write;
 mod overdue_timer_rows;
 pub(crate) use overdue_timer_rows::OverdueTimer;
 pub(crate) mod owed_writes;
+pub(crate) mod pending_work;
 pub(crate) mod spawn_plan;
 pub use outside_write::StaleWrite;
 pub(crate) mod retry;

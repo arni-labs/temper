@@ -189,6 +189,7 @@ impl Setter {
                 subject: Some(user.to_string()),
                 auth_generation: 0,
                 grant_id: Some(grant(user)),
+                agent_credential_id: None,
             })),
             Self::App => return AgentContext::for_service("app"),
             Self::Internal => return AgentContext::default(),

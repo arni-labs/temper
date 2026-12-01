@@ -41,6 +41,7 @@ pub(crate) use dispatch::authorized_http_endpoint_host;
 #[cfg(feature = "observe")]
 pub(crate) use dispatch::internal_http_capability_issuer;
 pub(crate) use dispatch::owed_writes;
+pub(crate) use dispatch::pending_work;
 pub use dispatch::{
     BootTimerCounts, BootTimers, DispatchCommand, DispatchError, DispatchExtOptions, StaleWrite,
     StateTimeoutTracker, TimerFollowHold,

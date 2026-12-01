@@ -24,4 +24,8 @@ pub struct IssuedCredential {
     /// The grant the token was issued under, when it names one. Revoking the
     /// grant advances its generation past 0.
     pub grant_id: Option<String>,
+    /// The `AgentCredential` record behind the identity, when it names one.
+    /// A saved identity that has one keeps it when it is saved again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_credential_id: Option<String>,
 }
