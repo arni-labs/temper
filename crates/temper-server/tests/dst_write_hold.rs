@@ -679,3 +679,186 @@ fn dst_a_hold_since_names_one_unbroken_hold() {
         });
     }
 }
+
+/// The hold's `settling` in a held answer.
+fn settling_of(body: &Value, trace: &str) -> usize {
+    assert_eq!(body["held"], json!(true), "{trace}: not held: {body}");
+    body["settling"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{trace}: no settling: {body}")) as usize
+}
+
+/// Every write of `action` on the records `ids`.
+fn written_all(store: &SimEventStore, tenant: &TenantId, ids: &[String], action: &str) -> usize {
+    ids.iter()
+        .map(|id| written(store, tenant, id, action))
+        .sum()
+}
+
+/// DST: a write admitted just before the hold never commits under it
+/// uncounted.
+///
+/// Workload, per seed: a tenant serves a seeded number of `Waiting` records,
+/// and the store is slow (a seeded delay) to take the next write of a seeded
+/// part of them. A move from outside (`Poke` over OData) is sent to each at
+/// once; the slow ones are admitted and handed to their records, but not yet
+/// committed, when the tenant is held over HTTP. Then the clock runs past
+/// the delays.
+///
+/// Invariants:
+/// - a move that commits after the hold answered was counted in that
+///   answer's `settling`: a caller that waits for `settling` 0 has seen
+///   every write the tenant will take while held;
+/// - a move the hold stopped is refused 503 `TenantHeld`, and nothing of it
+///   is written;
+/// - each move answered 200 is written once.
+#[test]
+fn dst_a_write_admitted_before_the_hold_never_commits_under_it_uncounted() {
+    for seed in 0..SEEDS {
+        let clock = Arc::new(ProcessClock::new());
+        let _sim = install_sim_context(clock.clone(), Arc::new(DeterministicIdGen::new(seed)));
+        let mut rng = DeterministicRng::new(seed ^ 0xad01_7ed0);
+        let store = SimEventStore::no_faults(seed);
+        let tenant = TenantId::new(format!("admitted-{seed}"));
+        let moves = 2 + rng.next_bound(10);
+        let slow = 1 + rng.next_bound(moves);
+        let delay = Duration::from_secs(1 + rng.next_bound(30) as u64);
+        let trace = format!("seed {seed}: {moves} moves, {slow} slow by {delay:?}");
+        let ids: Vec<String> = (0..moves).map(|n| format!("w{n}")).collect();
+
+        process_runtime().block_on(async {
+            clock.begin();
+            let state = server(&store, &[&tenant], &format!("admitted-{seed}"));
+            for id in &ids {
+                state
+                    .get_or_create_tenant_entity(&tenant, "Job", id, json!({}))
+                    .await
+                    .unwrap_or_else(|error| panic!("{trace}: create {id}: {error}"));
+                act(&state, &tenant, id, "Start").await;
+            }
+            for id in &ids[..slow] {
+                store.inject_append_delay(&format!("{tenant}:Job:{id}"), delay);
+            }
+            let sent: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    let (state, tenant) = (state.clone(), tenant.clone());
+                    let path = format!("/tdata/Jobs('{id}')/Jobs.Poke");
+                    tokio::spawn(async move {
+                        let (code, _, body) =
+                            request(&state, &tenant, Method::POST, &path, Some(json!({}))).await;
+                        (code, body)
+                    })
+                })
+                .collect();
+            settle().await;
+            let (code, held) = hold(&state, &tenant, KEY, Duration::from_secs(300)).await;
+            assert_eq!(code, StatusCode::OK, "{trace}: hold: {held}");
+            // Read at the answer, before anything else runs.
+            let before = written_all(&store, &tenant, &ids, "Poke");
+            let settling = settling_of(&held, &trace);
+            advance_to(tokio::time::Instant::now() + delay + STEP).await;
+            let mut taken = 0;
+            for answer in sent {
+                let (code, body) = answer.await.expect("the move's task ends");
+                match code {
+                    StatusCode::OK => taken += 1,
+                    StatusCode::SERVICE_UNAVAILABLE => assert_eq!(
+                        body["error"]["code"],
+                        json!("TenantHeld"),
+                        "{trace}: a refused move: {body}"
+                    ),
+                    other => panic!("{trace}: a move answered {other}: {body}"),
+                }
+            }
+            settle().await;
+            let after = written_all(&store, &tenant, &ids, "Poke");
+            assert_eq!(after, taken, "{trace}: each move answered 200 is written once");
+            assert!(
+                after - before <= settling,
+                "{trace}: {} moves committed under the hold, its answer counted {settling} settling",
+                after - before
+            );
+            clock.end(Duration::ZERO);
+        });
+    }
+}
+
+/// DST: a state timer that got past the hold's wait just before the hold
+/// fires under it only if the hold's answer counted it.
+///
+/// Workload, per seed: a tenant leaves more records `Waiting` (each timer due
+/// 60 s on) than the boot's fire gate takes at once, and its server restarts
+/// after they fell due, with the store slow (a seeded delay) to take each
+/// record's next write. The boot re-arms them: the gate's first timers fire
+/// and wait on the store, the rest wait for the gate, and the tenant is held
+/// over HTTP. Then the clock runs past the delays, and the hold is released.
+///
+/// Invariants:
+/// - a timer that fires after the hold answered was counted in that answer's
+///   `settling`: one that gets the gate under the hold waits for the release;
+/// - once released, every timer has fired exactly once.
+#[test]
+fn dst_a_timer_that_gets_the_gate_under_the_hold_waits_for_the_release() {
+    for seed in 0..SEEDS {
+        let clock = Arc::new(ProcessClock::new());
+        let _sim = install_sim_context(clock.clone(), Arc::new(DeterministicIdGen::new(seed)));
+        let mut rng = DeterministicRng::new(seed ^ 0x7177_e125);
+        let store = SimEventStore::no_faults(seed);
+        let tenant = TenantId::new(format!("gated-{seed}"));
+        let timers = 10 + rng.next_bound(14);
+        let delay = Duration::from_secs(1 + rng.next_bound(30) as u64);
+        let trace = format!("seed {seed}: {timers} timers, slow by {delay:?}");
+        let ids: Vec<String> = (0..timers).map(|n| format!("t{n}")).collect();
+
+        process_runtime().block_on(async {
+            clock.begin();
+            let state = server(&store, &[&tenant], &format!("gated-{seed}-a"));
+            for id in &ids {
+                state
+                    .get_or_create_tenant_entity(&tenant, "Job", id, json!({}))
+                    .await
+                    .unwrap_or_else(|error| panic!("{trace}: create {id}: {error}"));
+                act(&state, &tenant, id, "Start").await;
+            }
+            clock.end(Duration::from_secs(120));
+        });
+
+        process_runtime().block_on(async {
+            clock.begin();
+            for id in &ids {
+                store.inject_append_delay(&format!("{tenant}:Job:{id}"), delay);
+            }
+            let state = server(&store, &[&tenant], &format!("gated-{seed}-b"));
+            let _boot = state.start_runtime().await;
+            settle().await;
+            let (code, held) = hold(&state, &tenant, KEY, Duration::from_secs(300)).await;
+            assert_eq!(code, StatusCode::OK, "{trace}: hold: {held}");
+            let before = written_all(&store, &tenant, &ids, "Expire");
+            let settling = settling_of(&held, &trace);
+            // Past every delay, while still held.
+            for _ in 0..4 {
+                advance_to(tokio::time::Instant::now() + delay + STEP).await;
+            }
+            let under = written_all(&store, &tenant, &ids, "Expire");
+            assert!(
+                under - before <= settling,
+                "{trace}: {} timers fired under the hold, its answer counted {settling} settling",
+                under - before
+            );
+            let (code, body) = release(&state, &tenant, KEY).await;
+            assert_eq!(code, StatusCode::OK, "{trace}: release: {body}");
+            for _ in 0..4 {
+                advance_to(tokio::time::Instant::now() + delay + STEP).await;
+            }
+            for id in &ids {
+                assert_eq!(
+                    written(&store, &tenant, id, "Expire"),
+                    1,
+                    "{trace}: {id} fired once"
+                );
+            }
+            clock.end(Duration::ZERO);
+        });
+    }
+}
