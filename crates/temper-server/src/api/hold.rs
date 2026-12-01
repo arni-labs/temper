@@ -13,7 +13,8 @@
 //! release or a lapse has another. The hold is kept with the tenant's data,
 //! so a restart inside the lease keeps it and its `since`; one that could not
 //! be written (or a release whose removal could not be) answers 503
-//! `HoldNotSaved` and changes nothing. A hold
+//! `HoldNotSaved` and leaves the hold as it was (a hold takes effect while
+//! its row is written, so a renewal never lapses in between). A hold
 //! or release while another key holds the tenant answers 409
 //! `HeldByAnother` and changes nothing. Cedar decides who may: the
 //! `HoldWrites` action on the `TenantHold` resource, which the platform holds
