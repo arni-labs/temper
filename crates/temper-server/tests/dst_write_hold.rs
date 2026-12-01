@@ -457,3 +457,110 @@ fn dst_a_held_tenant_writes_nothing_and_fires_each_due_timer_once_after() {
         });
     }
 }
+
+/// The `since` a hold answer carries, which must be there and not empty.
+fn since_of((code, body): (StatusCode, Value), trace: &str) -> String {
+    assert_eq!(code, StatusCode::OK, "{trace}: {body}");
+    assert_eq!(body["held"], json!(true), "{trace}: {body}");
+    let since = body["since"].as_str().unwrap_or_default().to_string();
+    assert!(
+        !since.is_empty(),
+        "{trace}: a held answer names its hold: {body}"
+    );
+    since
+}
+
+/// `GET` the hold: its status and body.
+async fn read_hold(state: &ServerState, tenant: &TenantId) -> (StatusCode, Value) {
+    let (status, _, body) = request(
+        state,
+        tenant,
+        Method::GET,
+        &format!("/api/tenants/{tenant}/hold"),
+        None,
+    )
+    .await;
+    (status, body)
+}
+
+/// DST: a hold's `since` names one unbroken hold. A caller that counted
+/// records under a hold checks, before it moves on, that the hold it holds
+/// now is that one: a gap between them is a time writes were taken.
+///
+/// Workload, per seed: a tenant is held and renewed a seeded number of
+/// times inside its seeded lease; released and held again; left to lapse and
+/// held again; then the process restarts, after a seeded downtime shorter
+/// than the lease, and the tenant is held again.
+///
+/// Invariants:
+/// - every held answer (PUT, GET) carries a non-empty `since`, and a not-held
+///   answer an empty one;
+/// - renewals of an unbroken hold keep its `since`;
+/// - a hold begun after a release, a lapse or a restart never has a `since`
+///   any earlier hold had, though it is held under the same key.
+#[test]
+fn dst_a_hold_since_names_one_unbroken_hold() {
+    for seed in 0..SEEDS {
+        let clock = Arc::new(ProcessClock::new());
+        let _sim = install_sim_context(clock.clone(), Arc::new(DeterministicIdGen::new(seed)));
+        let mut rng = DeterministicRng::new(seed ^ 0x5157_ce00);
+        let store = SimEventStore::no_faults(seed);
+        let tenant = TenantId::new(format!("since-{seed}"));
+        let lease = Duration::from_secs(60 + rng.next_bound(240) as u64);
+        let renewals = 1 + rng.next_bound(3);
+        let downtime = Duration::from_secs(1 + rng.next_bound(lease.as_secs() as usize - 2) as u64);
+        let trace = format!("seed {seed}: lease {lease:?}, {renewals} renewals, down {downtime:?}");
+        let mut seen: Vec<String> = Vec::new();
+        let fresh = |since: String, why: &str, seen: &mut Vec<String>| {
+            assert!(
+                !seen.contains(&since),
+                "{trace}: a hold begun after {why} looks like an earlier one: {since} in {seen:?}"
+            );
+            seen.push(since);
+        };
+
+        process_runtime().block_on(async {
+            clock.begin();
+            let state = server(&store, &[&tenant], &format!("since-{seed}-a"));
+            let (_, idle) = read_hold(&state, &tenant).await;
+            assert_eq!(idle["since"], json!(""), "{trace}: not held: {idle}");
+
+            let first = since_of(hold(&state, &tenant, KEY, lease).await, &trace);
+            for _ in 0..renewals {
+                advance_to(tokio::time::Instant::now() + lease / 2).await;
+                let renewed = since_of(hold(&state, &tenant, KEY, lease).await, &trace);
+                assert_eq!(renewed, first, "{trace}: a renewal keeps the hold's since");
+                let read = since_of(read_hold(&state, &tenant).await, &trace);
+                assert_eq!(read, first, "{trace}: a read names the same hold");
+            }
+            fresh(first, "nothing", &mut seen);
+
+            let (code, body) = release(&state, &tenant, KEY).await;
+            assert_eq!(code, StatusCode::OK, "{trace}: release: {body}");
+            assert_eq!(body["since"], json!(""), "{trace}: released: {body}");
+            let after_release = since_of(hold(&state, &tenant, KEY, lease).await, &trace);
+            fresh(after_release, "a release", &mut seen);
+
+            advance_to(tokio::time::Instant::now() + lease + STEP).await;
+            let (_, lapsed) = read_hold(&state, &tenant).await;
+            assert_eq!(lapsed["since"], json!(""), "{trace}: lapsed: {lapsed}");
+            let after_lapse = since_of(hold(&state, &tenant, KEY, lease).await, &trace);
+            fresh(after_lapse, "a lapse", &mut seen);
+            clock.end(downtime);
+        });
+
+        process_runtime().block_on(async {
+            clock.begin();
+            let state = server(&store, &[&tenant], &format!("since-{seed}-b"));
+            let (_, restarted) = read_hold(&state, &tenant).await;
+            assert_eq!(
+                restarted["held"],
+                json!(false),
+                "{trace}: a restart ends the hold: {restarted}"
+            );
+            let after_restart = since_of(hold(&state, &tenant, KEY, lease).await, &trace);
+            fresh(after_restart, "a restart", &mut seen);
+            clock.end(Duration::ZERO);
+        });
+    }
+}
