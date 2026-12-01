@@ -862,3 +862,82 @@ fn dst_a_timer_that_gets_the_gate_under_the_hold_waits_for_the_release() {
         });
     }
 }
+
+/// DST: a renewal whose row is slow to write never answers the `since` of a
+/// hold the tenant fell out of meanwhile.
+///
+/// Workload, per seed: a tenant is held for a seeded lease and renewed under
+/// the same key a seeded time before that lease ends, while the store is
+/// slow (a seeded delay, longer than what is left of the lease) to write the
+/// renewal's row. A move from outside is sent after the first lease's end and
+/// before the row is written; then the clock runs past the delay.
+///
+/// Invariants:
+/// - a renewal that answers the first hold's `since` kept the tenant held
+///   without a gap: the move sent meanwhile was refused 503 `TenantHeld`, and
+///   nothing of it is written;
+/// - a move answered 200 is written once, and only a hold with another
+///   `since` may follow it.
+#[test]
+fn dst_a_slow_renewal_never_keeps_a_since_across_a_gap() {
+    for seed in 0..SEEDS {
+        let clock = Arc::new(ProcessClock::new());
+        let _sim = install_sim_context(clock.clone(), Arc::new(DeterministicIdGen::new(seed)));
+        let mut rng = DeterministicRng::new(seed ^ 0x9e7e_3a11);
+        let store = SimEventStore::no_faults(seed);
+        let tenant = TenantId::new(format!("renewed-{seed}"));
+        let lease = Duration::from_secs(10 + rng.next_bound(110) as u64);
+        let left = Duration::from_secs(1 + rng.next_bound(lease.as_secs() as usize / 2) as u64);
+        let delay = left + STEP * 2 + Duration::from_secs(rng.next_bound(30) as u64);
+        let trace = format!(
+            "seed {seed}: lease {lease:?}, renewed {left:?} before its end, row slow by {delay:?}"
+        );
+
+        process_runtime().block_on(async {
+            clock.begin();
+            let state = server(&store, &[&tenant], &format!("renewed-{seed}"));
+            state
+                .get_or_create_tenant_entity(&tenant, "Job", "w", json!({}))
+                .await
+                .unwrap_or_else(|error| panic!("{trace}: create w: {error}"));
+            act(&state, &tenant, "w", "Start").await;
+            let t0 = tokio::time::Instant::now();
+            let first = since_of(hold(&state, &tenant, KEY, lease).await, &trace);
+
+            advance_to(t0 + lease - left).await;
+            store.inject_hold_row_delay(tenant.as_str(), delay);
+            let renewal = {
+                let (state, tenant) = (state.clone(), tenant.clone());
+                tokio::spawn(async move { hold(&state, &tenant, KEY, lease).await })
+            };
+            settle().await;
+            // The first lease has ended; the renewal's row is not written yet.
+            advance_to(t0 + lease + STEP).await;
+            let path = "/tdata/Jobs('w')/Jobs.Poke";
+            let (code, _, body) =
+                request(&state, &tenant, Method::POST, path, Some(json!({}))).await;
+            advance_to(t0 + lease - left + delay + STEP).await;
+            let renewed = since_of(renewal.await.expect("the renewal's task ends"), &trace);
+            let taken = written(&store, &tenant, "w", "Poke");
+
+            match code {
+                StatusCode::OK => assert_eq!(taken, 1, "{trace}: a move answered 200 is written"),
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    assert_eq!(
+                        body["error"]["code"],
+                        json!("TenantHeld"),
+                        "{trace}: {body}"
+                    );
+                    assert_eq!(taken, 0, "{trace}: a refused move was written");
+                }
+                other => panic!("{trace}: the move answered {other}: {body}"),
+            }
+            assert!(
+                taken == 0 || renewed != first,
+                "{trace}: the renewal answered the first hold's since {first}, \
+                 but a move was taken between the leases ({code}: {body})"
+            );
+            clock.end(Duration::ZERO);
+        });
+    }
+}

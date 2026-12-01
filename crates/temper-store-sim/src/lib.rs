@@ -161,6 +161,8 @@ struct SimEventStoreInner {
     /// persisted the transition, but the caller's ask timeout expired before
     /// the reply arrived".
     pending_append_delays: BTreeMap<String, VecDeque<Duration>>,
+    /// One-shot delays of a tenant's next hold-row write, per tenant.
+    pending_hold_row_delays: BTreeMap<String, VecDeque<Duration>>,
     /// ADR-0153: declared key-index, co-committed with the journal under the same
     /// lock. `(tenant, entity_type, key_name, key_hash) -> entity_id`. This is the
     /// deterministic reference for the negative-existence access path the real
@@ -238,6 +240,7 @@ impl SimEventStore {
                 pending_lost_append_answers: BTreeMap::new(),
                 pending_landed_failures: BTreeMap::new(),
                 pending_append_delays: BTreeMap::new(),
+                pending_hold_row_delays: BTreeMap::new(),
                 key_index: BTreeMap::new(),
                 key_index_watermark: BTreeMap::new(),
                 meaning: BTreeMap::new(),
@@ -434,6 +437,15 @@ impl SimEventStore {
         inner
             .pending_append_delays
             .entry(persistence_id.to_string())
+            .or_default()
+            .push_back(delay);
+    }
+
+    /// Delay the next write of `tenant`'s hold row by `delay`, once.
+    pub fn inject_hold_row_delay(&self, tenant: &str, delay: Duration) {
+        self.lock()
+            .pending_hold_row_delays
+            .entry(tenant.to_string())
             .or_default()
             .push_back(delay);
     }
@@ -945,6 +957,20 @@ impl EventStore for SimEventStore {
         &self,
         hold: &temper_runtime::persistence::TenantHoldRecord,
     ) -> Result<(), PersistenceError> {
+        let delay = {
+            let mut inner = self.lock();
+            let delay = inner
+                .pending_hold_row_delays
+                .get_mut(&hold.tenant)
+                .and_then(VecDeque::pop_front);
+            inner
+                .pending_hold_row_delays
+                .retain(|_, delays| !delays.is_empty());
+            delay
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let mut inner = self.inner.lock().expect("SimEventStore lock poisoned"); // ci-ok: infallible lock
         inner.tenant_holds.insert(hold.tenant.clone(), hold.clone());
         Ok(())
