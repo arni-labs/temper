@@ -809,3 +809,86 @@ name = "Rollover""#,
         "Done"
     );
 }
+
+/// Asks for a platform credential, and answers.
+struct SignedInAdapter;
+
+#[async_trait]
+impl AgentAdapter for SignedInAdapter {
+    fn adapter_type(&self) -> &str {
+        "credential-settings-test"
+    }
+
+    fn requires_platform_credential(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _ctx: AdapterContext) -> Result<AdapterResult, AdapterError> {
+        Ok(AdapterResult::success(serde_json::json!({}), 1))
+    }
+}
+
+/// A call whose settings name a secret that is not set mints no credential;
+/// once the secret is set, the call mints one and is made.
+#[tokio::test]
+async fn a_credential_is_minted_only_for_a_call_with_its_secrets() {
+    let mut fixture = persisted_identity_fixture().await;
+    let mut adapters = crate::adapters::AdapterRegistry::new();
+    adapters.register(Arc::new(SignedInAdapter));
+    fixture.first.adapter_registry = Arc::new(adapters);
+    let vault = Arc::new(crate::secrets::SecretsVault::new(&[7; 32]));
+    fixture.first.secrets_vault = Some(Arc::clone(&vault));
+
+    let tenant = TenantId::default();
+    let agent_ctx = AgentContext::system();
+    let ctx = AdapterDispatchCtx {
+        entity_ref: WasmEntityRef {
+            tenant: &tenant,
+            entity_type: "AdapterRun",
+            entity_id: "run-1",
+        },
+        action: "Run",
+        agent_ctx: &agent_ctx,
+        mode: WasmDispatchMode::Inline,
+    };
+    let integration = temper_spec::automaton::Integration {
+        name: "run".to_string(),
+        trigger: "run".to_string(),
+        integration_type: "adapter".to_string(),
+        module: None,
+        on_success: Vec::new(),
+        on_failure: None,
+        llm: false,
+        config: BTreeMap::from([
+            (
+                "adapter".to_string(),
+                "credential-settings-test".to_string(),
+            ),
+            ("api_key".to_string(), "{secret:run_key}".to_string()),
+        ]),
+    };
+    let issued = || {
+        fixture
+            .first
+            .list_entity_ids(&tenant, "AgentCredential")
+            .len()
+    };
+    let entity_state = credential_entity_state();
+    let params = serde_json::json!({});
+
+    let refused = fixture
+        .first
+        .dispatch_single_adapter_integration(&ctx, &integration, &entity_state, &params)
+        .await
+        .expect_err("a call that names an unset secret fails");
+    assert!(refused.ends_with("run_key"), "{refused}");
+    assert_eq!(issued(), 0, "no credential is minted for it");
+
+    vault.cache_secret("default", "run_key", PROVIDER_SECRET.to_string());
+    fixture
+        .first
+        .dispatch_single_adapter_integration(&ctx, &integration, &entity_state, &params)
+        .await
+        .expect("a call with its secret is made");
+    assert_eq!(issued(), 1, "the call that was made minted one");
+}
