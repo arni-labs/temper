@@ -49,8 +49,8 @@ pub async fn healthz(State(state): State<ServerState>) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
-/// The answer to a move the store could not take: 503 `StoreUnavailable` with
-/// the store's own words. Retry-After is one second, as for a dispatch that ran
+/// The answer to a move the store could not take, or a record read that
+/// failed: 503 `StoreUnavailable` with the given words. Retry-After is one second, as for a dispatch that ran
 /// out of tries (ADR-0048): each try costs a refusal and no write.
 pub(crate) fn store_unavailable(error: &str) -> Response {
     let mut response =

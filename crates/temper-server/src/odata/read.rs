@@ -225,8 +225,9 @@ fn resource_not_found_response(set_name: &str, key: &str) -> Response {
     .into_response()
 }
 
-/// Load one existing entity's body for an authorization decision, or `404` when
-/// the entity does not exist in the tenant.
+/// Load one existing entity's body for an authorization decision, `404` when
+/// the entity does not exist in the tenant, or `503` when the read failed and
+/// whether it exists is unknown.
 pub(crate) async fn load_existing_entity_descriptor_body(
     state: &ServerState,
     tenant: &TenantId,
@@ -253,7 +254,18 @@ pub(crate) async fn load_existing_entity_descriptor_body(
                 .apply(&mut body);
             Ok(body)
         }
-        Ok(None) | Err(_) => Err(resource_not_found_response(set_name, key)),
+        Ok(None) => Err(resource_not_found_response(set_name, key)),
+        // The caller has not been authorized yet, so the store's words go to
+        // the log, not the answer.
+        Err(error) => {
+            tracing::warn!(
+                tenant = %tenant, entity_type, key, error = %error,
+                "existing entity read failed"
+            );
+            Err(crate::write_health::store_unavailable(&format!(
+                "Entity '{set_name}' with key '{key}' could not be read"
+            )))
+        }
     }
 }
 

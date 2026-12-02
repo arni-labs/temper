@@ -8,7 +8,8 @@ use crate::authz::require_observe_auth;
 use crate::entity_actor::EntityResponse;
 use crate::state::ServerState;
 
-/// Load an existing entity and authorize reading it, or answer `404`.
+/// Load an existing entity and authorize reading it, or answer `404` (or `503`
+/// when the read failed).
 pub(super) async fn require_existing_entity_read(
     state: &ServerState,
     authenticated: &AuthenticatedRequestContext,
@@ -23,7 +24,7 @@ pub(super) async fn require_existing_entity_read(
         entity_id,
     )
     .await
-    .map_err(|_| StatusCode::NOT_FOUND)?;
+    .map_err(|response| response.status())?;
     authorize_entity_read(state, authenticated, entity_type, entity_id, &body)
 }
 
@@ -59,7 +60,8 @@ pub(super) async fn require_history_read(
 /// Read an existing entity's current state and authorize returning it.
 ///
 /// Answers `404` for an id that does not exist or was deleted, and never
-/// starts an entity for one (see [`ServerState::get_existing_entity_state`]).
+/// starts an entity for one (see [`ServerState::get_existing_entity_state`]);
+/// `503` when the read failed.
 /// Routes that answer more than once (a wait that wakes, a stream that sends
 /// later events) call this for each answer, so every decision is made on a
 /// state no older than what is sent.
@@ -72,8 +74,10 @@ pub(super) async fn load_authorized_entity_state(
     let entity = state
         .get_existing_entity_state(authenticated.tenant(), entity_type, entity_id)
         .await
-        .ok()
-        .flatten()
+        .map_err(|error| {
+            tracing::warn!(entity_type, entity_id, error = %error, "existing entity read failed");
+            StatusCode::SERVICE_UNAVAILABLE
+        })?
         .ok_or(StatusCode::NOT_FOUND)?;
     authorize_entity_state(state, authenticated, entity_type, entity_id, &entity)?;
     Ok(entity)
