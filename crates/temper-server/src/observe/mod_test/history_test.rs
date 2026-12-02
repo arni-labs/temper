@@ -116,6 +116,26 @@ async fn history_store_read_failure_answers_unavailable() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
+/// A record no actor holds is read from the store; when that read fails, the
+/// route says so instead of answering 404, as for a record that is not there.
+#[tokio::test]
+async fn history_of_a_cold_record_whose_read_fails_answers_unavailable() {
+    let sim = SimEventStore::no_faults(8);
+    let entity_id = "order-cold-unreadable";
+    add_items(&state_with_journal(sim.clone()), entity_id, 1).await;
+    let reader = state_with_journal(sim.clone());
+    assert!(!actor_is_loaded(&reader, entity_id), "no actor holds it");
+
+    // One failure: the record read takes it, and the journal is readable after.
+    sim.fail_next_reads(&format!("{}:Order:{entity_id}", TenantId::default()), 1);
+    let (status, _) = history_response(
+        reader,
+        &format!("/observe/entities/Order/{entity_id}/history"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
 /// A server whose only storage is `store` as its event journal.
 fn state_with_journal(store: impl EventStore) -> ServerState {
     let mut state = test_state_with_registry();

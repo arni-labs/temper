@@ -18,6 +18,8 @@ mod pagination_count;
 mod pagination_metadata;
 #[path = "odata_read/platform_context_keys.rs"]
 mod platform_context_keys;
+#[path = "odata_read/read_failure.rs"]
+mod read_failure;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
