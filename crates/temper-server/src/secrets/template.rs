@@ -1,13 +1,38 @@
 //! Secret template resolution for integration configs.
 //!
 //! Scans `BTreeMap<String, String>` values for `{secret:KEY}` patterns
-//! and substitutes them with values from the [`SecretsVault`]. Missing
-//! secrets leave the template pattern as-is so callers can detect
-//! unresolved references without crashing.
+//! and substitutes them with values from the [`SecretsVault`].
+//! [`resolve_secret_templates`] leaves a template whose secret is not set
+//! as it is; [`fill_secret_templates`] names each such secret instead.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::vault::SecretsVault;
+
+/// Fill `config`'s `{secret:KEY}` templates for `tenant`, or name each
+/// secret they name that is not set: none is set without a vault.
+///
+/// A value a secret holds is put in as it is, never read for templates.
+///
+/// # Errors
+///
+/// The names of the secrets that are not set, each once.
+pub fn fill_secret_templates(
+    config: &BTreeMap<String, String>,
+    vault: Option<&SecretsVault>,
+    tenant: &str,
+) -> Result<BTreeMap<String, String>, BTreeSet<String>> {
+    let mut unset = BTreeSet::new();
+    let filled = config
+        .iter()
+        .map(|(k, v)| (k.clone(), fill_value(v, vault, tenant, &mut unset)))
+        .collect();
+    if unset.is_empty() {
+        Ok(filled)
+    } else {
+        Err(unset)
+    }
+}
 
 /// Resolve `{secret:KEY}` patterns in integration config values.
 ///
@@ -23,15 +48,24 @@ pub fn resolve_secret_templates(
 ) -> BTreeMap<String, String> {
     config
         .iter()
-        .map(|(k, v)| (k.clone(), resolve_value(v, vault, tenant)))
+        .map(|(k, v)| {
+            let value = fill_value(v, Some(vault), tenant, &mut BTreeSet::new());
+            (k.clone(), value)
+        })
         .collect()
 }
 
 /// Template prefix for secret references.
 const SECRET_PREFIX: &str = "{secret:";
 
-/// Resolve all `{secret:...}` patterns within a single string value.
-fn resolve_value(value: &str, vault: &SecretsVault, tenant: &str) -> String {
+/// Resolve all `{secret:...}` patterns within a single string value, adding
+/// the name of each secret that is not set to `unset`.
+fn fill_value(
+    value: &str,
+    vault: Option<&SecretsVault>,
+    tenant: &str,
+    unset: &mut BTreeSet<String>,
+) -> String {
     let mut result = String::with_capacity(value.len());
     let mut remaining = value;
 
@@ -42,10 +76,11 @@ fn resolve_value(value: &str, vault: &SecretsVault, tenant: &str) -> String {
         let after_prefix = &remaining[start + SECRET_PREFIX.len()..];
         if let Some(end) = after_prefix.find('}') {
             let key = &after_prefix[..end];
-            if let Some(secret) = vault.get_secret(tenant, key) {
+            if let Some(secret) = vault.and_then(|vault| vault.get_secret(tenant, key)) {
                 result.push_str(&secret);
             } else {
                 // Missing secret — leave the pattern as-is.
+                unset.insert(key.to_string());
                 let pattern_end = start + SECRET_PREFIX.len() + end + 1;
                 result.push_str(&remaining[start..pattern_end]);
             }
@@ -150,5 +185,39 @@ mod tests {
 
         let resolved = resolve_secret_templates(&config, &vault, "other-tenant");
         assert_eq!(resolved["key"], "{secret:API_KEY}");
+    }
+
+    #[test]
+    fn fill_names_each_unset_secret_once() {
+        let vault = test_vault();
+        let mut config = BTreeMap::new();
+        config.insert("a".into(), "{secret:B_KEY}{secret:API_KEY}".into());
+        config.insert("b".into(), "{secret:A_KEY} {secret:B_KEY}".into());
+
+        let unset = fill_secret_templates(&config, Some(&vault), "t1").unwrap_err();
+        assert_eq!(unset.into_iter().collect::<Vec<_>>(), ["A_KEY", "B_KEY"]);
+
+        let unset = fill_secret_templates(&config, None, "t1").unwrap_err();
+        assert_eq!(
+            unset.into_iter().collect::<Vec<_>>(),
+            ["API_KEY", "A_KEY", "B_KEY"]
+        );
+    }
+
+    #[test]
+    fn fill_puts_values_in_as_they_are() {
+        let vault = test_vault();
+        vault.cache_secret("t1", "TEMPLATE", "{secret:UNSET}".into());
+        let mut config = BTreeMap::new();
+        config.insert("auth".into(), "Bearer {secret:TEMPLATE}".into());
+        config.insert("url".into(), "https://example.com".into());
+
+        let filled = fill_secret_templates(&config, Some(&vault), "t1").unwrap();
+        assert_eq!(filled["auth"], "Bearer {secret:UNSET}");
+        assert_eq!(filled["url"], "https://example.com");
+
+        config.remove("auth");
+        let filled = fill_secret_templates(&config, None, "t1").unwrap();
+        assert_eq!(filled["url"], "https://example.com");
     }
 }

@@ -14,7 +14,7 @@ use crate::adapters::{
 use crate::entity_actor::{EntityMsg, EntityResponse, EntityState};
 use crate::identity::hash_token;
 use crate::request_context::AgentContext;
-use crate::secrets::template::resolve_secret_templates;
+use crate::secrets::template::fill_secret_templates;
 use temper_runtime::scheduler::{sim_now, sim_uuid};
 use temper_runtime::tenant::TenantId;
 
@@ -355,9 +355,28 @@ impl crate::state::ServerState {
         };
 
         let tenant = ctx.entity_ref.tenant.to_string();
-        let integration_config = match self.secrets_vault.as_ref() {
-            Some(vault) => resolve_secret_templates(&integration.config, vault, &tenant),
-            None => integration.config.clone(),
+        // A call is made with every secret its settings name, or not at all:
+        // nothing is minted, run or sent for it.
+        let integration_config = match fill_secret_templates(
+            &integration.config,
+            self.secrets_vault.as_deref(),
+            &tenant,
+        ) {
+            Ok(config) => config,
+            Err(unset) => {
+                let names = unset.into_iter().collect::<Vec<_>>().join(", ");
+                return self
+                    .handle_adapter_failure(
+                        ctx,
+                        integration,
+                        format!(
+                            "adapter integration '{}' names secrets that are not set: {names}",
+                            integration.name
+                        ),
+                        0,
+                    )
+                    .await;
+            }
         };
         let secrets = self
             .secrets_vault

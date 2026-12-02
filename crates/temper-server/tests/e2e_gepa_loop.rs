@@ -1574,6 +1574,12 @@ MOCK_OUTPUT
             "kind = \"wasm\"\nmodule = \"gepa-proposer-agent\"",
             "kind = \"adapter\"\nadapter = \"claude_code\"",
         )
+        // The mock proposer reads no secret, and the adapter is called only
+        // with secrets that are set.
+        .replace(
+            "temper_api_key = \"{secret:temper_api_key}\"\nsandbox_url = \"{secret:sandbox_url}\"\n",
+            "",
+        )
         .replace(
             "workdir = \"/workspace\"",
             &format!("command = \"{mock_path}\"\nworkdir = \"{mock_workdir}\""),
